@@ -1,8 +1,6 @@
 import pandas as pd
 
-from footfall.features.pipeline import (
-    create_live_prediction_timestamps,
-)
+import footfall.features.pipeline as pipeline
 
 
 def test_create_live_prediction_timestamps() -> None:
@@ -13,8 +11,10 @@ def test_create_live_prediction_timestamps() -> None:
         tz="UTC",
     )
 
-    prediction_timestamps = create_live_prediction_timestamps(
-        reference_timestamp
+    prediction_timestamps = (
+        pipeline.create_live_prediction_timestamps(
+            reference_timestamp
+        )
     )
 
     assert len(prediction_timestamps) == 24
@@ -28,9 +28,104 @@ def test_create_live_prediction_timestamps() -> None:
         "Europe/Zurich"
     )
 
-    assert set(target_timestamps_local.hour) == set(range(24))
+    assert set(
+        target_timestamps_local.hour
+    ) == set(range(24))
 
     assert all(
         target_timestamps_local.date
         == pd.Timestamp("2026-11-23").date()
+    )
+
+
+def test_update_verified_targets_only_uses_verified_counts(
+    monkeypatch,
+) -> None:
+    """Test that only verified Hystreet counts are added as target labels."""
+
+    feature_store_dataframe = pd.DataFrame(
+        {
+            "target_timestamp": pd.to_datetime(
+                [
+                    "2026-11-27 10:00:00+00:00",
+                    "2026-11-27 11:00:00+00:00",
+                    "2026-11-27 12:00:00+00:00",
+                ]
+            ),
+            "target_pedestrians": [
+                None,
+                None,
+                999.0,
+            ],
+            "target_unverified": [
+                None,
+                None,
+                False,
+            ],
+        }
+    )
+
+    pedestrian_dataframe = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                [
+                    "2026-11-27 10:00:00+00:00",
+                    "2026-11-27 11:00:00+00:00",
+                    "2026-11-27 12:00:00+00:00",
+                ]
+            ),
+            "pedestrians_count": [
+                150.0,
+                200.0,
+                300.0,
+            ],
+            "unverified": [
+                False,
+                True,
+                False,
+            ],
+        }
+    )
+
+    saved_updates = []
+
+    monkeypatch.setattr(
+        pipeline,
+        "load_feature_store",
+        lambda: feature_store_dataframe,
+    )
+
+    monkeypatch.setattr(
+        pipeline,
+        "save_feature_rows",
+        lambda dataframe: saved_updates.append(
+            dataframe.copy()
+        ),
+    )
+
+    updated_count = pipeline.update_verified_targets(
+        pedestrian_dataframe
+    )
+
+    assert updated_count == 1
+    assert len(saved_updates) == 1
+
+    update_dataframe = saved_updates[0]
+
+    assert len(update_dataframe) == 1
+
+    assert (
+        update_dataframe.iloc[0]["target_timestamp"]
+        == pd.Timestamp(
+            "2026-11-27 10:00:00+00:00"
+        )
+    )
+
+    assert (
+        update_dataframe.iloc[0]["target_pedestrians"]
+        == 150.0
+    )
+
+    assert not bool(
+        update_dataframe.iloc[0]["target_unverified"]
     )

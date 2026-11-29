@@ -122,7 +122,7 @@ def run_training_pipeline() -> None:
             }
         )
 
-        # Log point-model and baseline metrics.
+        # Log point-model, baseline, and quantile metrics.
         mlflow.log_metrics(
             {
                 "validation_mae": validation_metrics["mae"],
@@ -133,7 +133,6 @@ def run_training_pipeline() -> None:
                 "test_baseline_mae": (
                     test_baseline_metrics["mae"]
                 ),
-
                 "validation_p10_pinball_loss": (
                     validation_quantile_metrics[
                         "p10_pinball_loss"
@@ -159,7 +158,6 @@ def run_training_pipeline() -> None:
                         "ordered_fraction"
                     ]
                 ),
-
                 "test_p10_pinball_loss": (
                     test_quantile_metrics[
                         "p10_pinball_loss"
@@ -214,12 +212,25 @@ def run_training_pipeline() -> None:
                 ],
             )
 
-        # Champion selection uses validation MAE only.
-        # The test set is not used for model selection.
-        promoted = promote_if_best(
+        # Compare the candidate and current champion on the same
+        # current validation data. The test set is not used for model selection.
+        (
+            promoted,
+            champion_validation_mae,
+        ) = promote_if_best(
             model_version=logged_model.registered_model_version,
-            validation_mae=validation_metrics["mae"],
+            candidate_validation_mae=validation_metrics["mae"],
+            X_validation=X_validation,
+            y_validation=y_validation,
         )
+
+        # Log the current champion's MAE on the same validation data
+        # so the comparison is visible in MLflow.
+        if champion_validation_mae is not None:
+            mlflow.log_metric(
+                "champion_validation_mae",
+                champion_validation_mae,
+            )
 
         if promoted:
             print(
@@ -255,6 +266,12 @@ def run_training_pipeline() -> None:
             f"Validation model MAE: "
             f"{validation_metrics['mae']:.2f}"
         )
+
+        if champion_validation_mae is not None:
+            print(
+                f"Current champion MAE on same validation data: "
+                f"{champion_validation_mae:.2f}"
+            )
 
         print(
             f"Test baseline MAE: "

@@ -1,5 +1,8 @@
+import mlflow.sklearn
+import pandas as pd
 from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
+from sklearn.metrics import mean_absolute_error
 
 
 MODEL_NAME = "zurich-footfall-model"
@@ -8,9 +11,11 @@ CHAMPION_ALIAS = "champion"
 
 def promote_if_best(
     model_version: int,
-    validation_mae: float,
-) -> bool:
-    """Promote a model version if it beats the current champion."""
+    candidate_validation_mae: float,
+    X_validation: pd.DataFrame,
+    y_validation: pd.Series,
+) -> tuple[bool, float | None]:
+    """Promote a candidate if it beats the champion on current validation data."""
 
     client = MlflowClient()
 
@@ -20,35 +25,39 @@ def promote_if_best(
             CHAMPION_ALIAS,
         )
     except MlflowException:
+        # If no champion exists yet, promote the first registered model.
         client.set_registered_model_alias(
             MODEL_NAME,
             CHAMPION_ALIAS,
             str(model_version),
         )
-        return True
 
-    champion_run = client.get_run(
-        champion.run_id
+        return True, None
+
+    # Load the currently registered champion model.
+    champion_model = mlflow.sklearn.load_model(
+        f"models:/{MODEL_NAME}/{champion.version}"
     )
 
-    champion_validation_mae = (
-        champion_run.data.metrics.get(
-            "validation_mae"
-        )
+    # Evaluate the champion on exactly the same validation data
+    # as the newly trained candidate.
+    champion_predictions = champion_model.predict(
+        X_validation
     )
 
-    if champion_validation_mae is None:
-        raise ValueError(
-            "Current champion does not have a "
-            "'validation_mae' metric."
-        )
+    champion_validation_mae = mean_absolute_error(
+        y_validation,
+        champion_predictions,
+    )
 
-    if validation_mae < champion_validation_mae:
+    # Only move the champion alias if the candidate is better.
+    if candidate_validation_mae < champion_validation_mae:
         client.set_registered_model_alias(
             MODEL_NAME,
             CHAMPION_ALIAS,
             str(model_version),
         )
-        return True
 
-    return False
+        return True, champion_validation_mae
+
+    return False, champion_validation_mae

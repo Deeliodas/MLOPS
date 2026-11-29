@@ -16,7 +16,10 @@ from footfall.features.ingest_weather import (
     load_historical_weather,
     load_live_weather,
 )
-from footfall.features.store import save_feature_rows
+from footfall.features.store import (
+    load_feature_store,
+    save_feature_rows,
+)
 
 
 def run_backfill(
@@ -70,6 +73,70 @@ def run_backfill(
         f"Saved {len(feature_dataframe)} training feature rows "
         f"to {feature_store_path}"
     )
+
+
+def update_verified_targets(
+    pedestrian_dataframe: pd.DataFrame,
+) -> int:
+    """Add newly verified pedestrian counts to existing feature-store rows."""
+
+    feature_store_dataframe = load_feature_store()
+
+    # Find feature-store rows that do not have a target label yet.
+    pending_targets = feature_store_dataframe[
+        feature_store_dataframe["target_pedestrians"].isna()
+    ][
+        ["target_timestamp"]
+    ].copy()
+
+    if pending_targets.empty:
+        return 0
+
+    # Only verified Hystreet observations may become training labels.
+    verified_pedestrian_dataframe = pedestrian_dataframe[
+        ~pedestrian_dataframe["unverified"].astype(bool)
+    ][
+        [
+            "timestamp",
+            "pedestrians_count",
+            "unverified",
+        ]
+    ].copy()
+
+    # Match an open feature-store target with the observed Hystreet count
+    # for exactly the same timestamp.
+    label_updates = pending_targets.merge(
+        verified_pedestrian_dataframe,
+        left_on="target_timestamp",
+        right_on="timestamp",
+        how="inner",
+    )
+
+    if label_updates.empty:
+        return 0
+
+    label_updates = label_updates.rename(
+        columns={
+            "pedestrians_count": "target_pedestrians",
+            "unverified": "target_unverified",
+        }
+    )
+
+    # Only update target columns.
+    # Existing feature values are preserved by the feature-store upsert.
+    label_updates = label_updates[
+        [
+            "target_timestamp",
+            "target_pedestrians",
+            "target_unverified",
+        ]
+    ].copy()
+
+    save_feature_rows(
+        label_updates
+    )
+
+    return len(label_updates)
 
 
 def create_live_prediction_timestamps(
@@ -126,6 +193,17 @@ def run_live_pipeline() -> pd.DataFrame:
     """Build and store feature rows for all target hours of the next local day."""
 
     pedestrian_dataframe = ingest_pedestrian_data()
+
+    # Add newly available verified Hystreet counts as labels
+    # to previously created live feature rows.
+    updated_target_count = update_verified_targets(
+        pedestrian_dataframe
+    )
+
+    print(
+        f"Updated {updated_target_count} verified target labels "
+        f"in the feature store."
+    )
 
     # Use the actual current time to determine the next local day.
     # Do not use the latest Hystreet timestamp because the source
