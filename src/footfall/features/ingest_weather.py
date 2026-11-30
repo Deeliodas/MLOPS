@@ -35,8 +35,10 @@ def load_historical_weather(
     response = get_with_retry(
         weather_settings["historical_api_url"],
         params=parameters,
-        timeout=30,
-    )                
+        timeout=60,
+        max_attempts=4,
+        backoff_seconds=5.0,
+    )            
 
     #converts the API's JSON response into Python data.
     payload = response.json()                    
