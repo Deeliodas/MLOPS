@@ -22,6 +22,15 @@ from footfall.features.store import (
 )
 
 
+HISTORICAL_WEATHER_PRODUCT = (
+    "open_meteo_previous_runs_day1"
+)
+
+LIVE_WEATHER_PRODUCT = (
+    "open_meteo_live_forecast"
+)
+
+
 def run_backfill(
     start_date: str,
     end_date: str,
@@ -63,6 +72,24 @@ def run_backfill(
             < end_timestamp
         )
     ].copy()
+
+    # Historical weather uses Open-Meteo previous_day1,
+    # which represents a fixed 24-hour forecast lead.
+    # These columns are metadata and are not model features.
+    feature_dataframe["weather_forecast_product"] = (
+        HISTORICAL_WEATHER_PRODUCT
+    )
+
+    feature_dataframe["weather_forecast_lead_hours"] = (
+        24.0
+    )
+
+    # Historical rows do not store the time at which the
+    # backfill process retrieved the archived forecast,
+    # because that is not the original forecast issue time.
+    feature_dataframe["weather_forecast_retrieved_at"] = (
+        pd.NaT
+    )
 
     # Save or update historical rows in the persistent GCS feature store.
     feature_store_path = save_feature_rows(
@@ -310,6 +337,31 @@ def run_live_pipeline() -> pd.DataFrame:
             "Live feature rows contain missing weather values:\n"
             f"{missing_weather_rows.to_string(index=False)}"
         )
+
+    # Store metadata describing the live weather forecast.
+    # These columns are not part of the model feature whitelist.
+    live_features["weather_forecast_product"] = (
+        LIVE_WEATHER_PRODUCT
+    )
+
+    # Record when the current forecast was retrieved.
+    # This must not be confused with the weather model's
+    # internal run initialisation time.
+    live_features["weather_forecast_retrieved_at"] = (
+        current_timestamp
+    )
+
+    # Record the effective forecast lead for every target hour.
+    # This makes the difference between historical fixed 24-hour
+    # forecasts and live forecasts transparent.
+    live_features["weather_forecast_lead_hours"] = (
+        (
+            live_features["target_timestamp"]
+            - current_timestamp
+        )
+        .dt.total_seconds()
+        / 3600
+    )
 
     feature_store_path = save_feature_rows(
         live_features
