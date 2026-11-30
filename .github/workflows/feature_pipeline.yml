@@ -6,12 +6,37 @@ on:
     - cron: "15 */3 * * *"
       timezone: "Europe/Zurich"
 
-  # Allow manual runs from the GitHub Actions UI.
+  
+  # Allow manual live runs and historical backfills.
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Feature pipeline mode"
+        required: true
+        default: "live"
+        type: choice
+        options:
+          - live
+          - backfill
+
+      start_date:
+        description: "Backfill start date (YYYY-MM-DD)"
+        required: false
+        type: string
+
+      end_date:
+        description: "Backfill end date (YYYY-MM-DD)"
+        required: false
+        type: string
+
 
 permissions:
   contents: read
   id-token: write
+
+concurrency:
+  group: feature-pipeline
+  cancel-in-progress: false
 
 jobs:
   feature-pipeline:
@@ -43,4 +68,20 @@ jobs:
           service_account: github-feature-pipeline@zurich-footfall-forecast.iam.gserviceaccount.com
 
       - name: Run live feature pipeline
+        if: github.event_name == 'schedule' || inputs.mode == 'live'
         run: uv run python -m footfall.features.pipeline live
+
+      - name: Run historical backfill
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'backfill'
+        env:
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+        run: |
+          if [ -z "$START_DATE" ] || [ -z "$END_DATE" ]; then
+            echo "Both start_date and end_date are required for backfill."
+            exit 1
+          fi
+
+          uv run python -m footfall.features.pipeline backfill \
+            --start-date "$START_DATE" \
+            --end-date "$END_DATE"
