@@ -21,6 +21,11 @@ from footfall.training.registry import (
     promote_if_best,
 )
 
+from footfall.common.config import SETTINGS
+
+from footfall.training.reproducibility import (
+    log_training_metadata,
+)
 
 def run_training_pipeline() -> None:
     """Run the complete model training and evaluation pipeline."""
@@ -32,8 +37,8 @@ def run_training_pipeline() -> None:
     # Load verified and complete training rows from the GCS feature store.
     dataframe = load_training_data()
 
-    # Chronological split:
-    # 70% train, 15% validation, 15% test.
+    # Chronological 70/15/15 split with a temporal gap
+    # based on the forecast horizon and label availability buffer.
     (
         train_dataframe,
         validation_dataframe,
@@ -57,11 +62,20 @@ def run_training_pipeline() -> None:
 
     with mlflow.start_run():
 
+        # Log the dataset and configuration for reproducibility.
+        log_training_metadata(
+            dataframe=dataframe,
+            train_dataframe=train_dataframe,
+            validation_dataframe=validation_dataframe,
+            test_dataframe=test_dataframe,
+        )
+
         # Train the main point prediction model.
         model = train_model(
             X_train,
             y_train,
         )
+
 
         # Train P10, P50, and P90 quantile models.
         quantile_models = train_quantile_models(
@@ -113,9 +127,13 @@ def run_training_pipeline() -> None:
                 "max_iter": 200,
                 "learning_rate": 0.05,
                 "random_state": 42,
-                "train_fraction": 0.70,
-                "validation_fraction": 0.15,
-                "test_fraction": 0.15,
+                "train_fraction": SETTINGS["training"]["train_fraction"],
+                "validation_fraction": SETTINGS["training"]["validation_fraction"],
+                "test_fraction": (
+                    1
+                    - SETTINGS["training"]["train_fraction"]
+                    - SETTINGS["training"]["validation_fraction"]
+                ),
                 "p10_quantile": 0.10,
                 "p50_quantile": 0.50,
                 "p90_quantile": 0.90,

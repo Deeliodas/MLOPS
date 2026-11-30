@@ -49,6 +49,7 @@ def load_training_data() -> pd.DataFrame:
 
 
 
+
 def split_training_data(
     dataframe: pd.DataFrame,
 ) -> tuple[
@@ -56,10 +57,13 @@ def split_training_data(
     pd.DataFrame,
     pd.DataFrame,
 ]:
-    """Split data chronologically into train, validation, and test sets."""
+    """Split data chronologically with a temporal gap between datasets."""
 
     train_fraction = SETTINGS["training"]["train_fraction"]
     validation_fraction = SETTINGS["training"]["validation_fraction"]
+
+    forecast_horizon = SETTINGS["target"]["forecast_horizon_hours"]
+    label_buffer = SETTINGS["training"]["label_availability_buffer_hours"]
 
     if train_fraction <= 0:
         raise ValueError(
@@ -75,6 +79,15 @@ def split_training_data(
         raise ValueError(
             "Train and validation fractions must sum to less than 1."
         )
+
+    if label_buffer < 0:
+        raise ValueError(
+            "Label availability buffer must not be negative."
+        )
+
+    temporal_gap = pd.Timedelta(
+        hours=forecast_horizon + label_buffer
+    )
 
     train_end = int(
         len(dataframe) * train_fraction
@@ -120,6 +133,38 @@ def split_training_data(
     ):
         raise ValueError(
             "Validation and test data overlap in time."
+        )
+
+    # Remove training targets that would not yet be available
+    # at the first validation prediction time.
+    train_cutoff = (
+        validation_dataframe["target_timestamp"].min()
+        - temporal_gap
+    )
+
+    train_dataframe = train_dataframe[
+        train_dataframe["target_timestamp"] < train_cutoff
+    ].copy()
+
+    # Allow validation labels to become available before
+    # the first test prediction time.
+    validation_cutoff = (
+        test_dataframe["target_timestamp"].min()
+        - temporal_gap
+    )
+
+    validation_dataframe = validation_dataframe[
+        validation_dataframe["target_timestamp"]
+        < validation_cutoff
+    ].copy()
+
+    if (
+        train_dataframe.empty
+        or validation_dataframe.empty
+        or test_dataframe.empty
+    ):
+        raise ValueError(
+            "Temporal gap produced an empty dataset."
         )
 
     return (

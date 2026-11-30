@@ -111,3 +111,4 @@ feature_store:
 training:
   train_fraction: 0.7
   validation_fraction: 0.15
+  label_availability_buffer_hours: 24
