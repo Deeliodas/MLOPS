@@ -109,9 +109,23 @@ def update_verified_targets(
 
     feature_store_dataframe = load_feature_store()
 
-    # Find feature-store rows that do not have a target label yet.
+    # A new feature store may not contain any rows yet.
+    if feature_store_dataframe.empty:
+        return 0
+
+    # Live-only feature stores may not have target columns yet.
+    feature_store_dataframe = feature_store_dataframe.reindex(
+        columns=[
+            "target_timestamp",
+            "target_pedestrians",
+            "target_unverified",
+        ]
+    )
+
+    # Find targets that are missing or not yet verified.
     pending_targets = feature_store_dataframe[
         feature_store_dataframe["target_pedestrians"].isna()
+        | ~feature_store_dataframe["target_unverified"].eq(False).fillna(False)
     ][
         ["target_timestamp"]
     ].copy()
@@ -361,6 +375,15 @@ def run_live_pipeline() -> pd.DataFrame:
         )
         .dt.total_seconds()
         / 3600
+    )
+
+    # Live features do not have observed targets yet.
+    live_features["target_pedestrians"] = float("nan")
+
+    live_features["target_unverified"] = pd.Series(
+        pd.NA,
+        index=live_features.index,
+        dtype="boolean",
     )
 
     feature_store_path = save_feature_rows(

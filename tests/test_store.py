@@ -2,13 +2,12 @@
 # Verifies that training and live feature snapshots are saved and loaded correctly and that invalid store types raise an error.
 
 
-from pathlib import Path
-
 import pandas as pd
-import pytest
+
 
 import footfall.features.store as store
 
+from unittest.mock import Mock
 
 def create_test_dataframe() -> pd.DataFrame:
     """Create a small feature dataframe for store tests."""
@@ -31,90 +30,72 @@ def create_test_dataframe() -> pd.DataFrame:
             ],
         }
     )
+                
+        
+def test_feature_store_upsert_preserves_features(monkeypatch):
+    """Insert live features and add verified labels without duplication."""
 
+    fake_blob = Mock()
+    stored_data = {}
 
-def test_save_and_load_training_snapshot(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Test saving and loading a training feature snapshot."""
+    def upload_from_file(file, content_type):
+        stored_data["parquet"] = file.read()
+
+    fake_blob.exists.side_effect = (
+        lambda: "parquet" in stored_data
+    )
+
+    fake_blob.download_as_bytes.side_effect = (
+        lambda: stored_data["parquet"]
+    )
+
+    fake_blob.upload_from_file.side_effect = upload_from_file
 
     monkeypatch.setattr(
         store,
-        "ROOT_DIR",
-        tmp_path,
+        "get_feature_store_blob",
+        lambda: fake_blob,
     )
 
-    dataframe = create_test_dataframe()
-
-    file_path = store.save_feature_snapshot(
-        dataframe,
-        store_type="training",
+    timestamp = pd.Timestamp(
+        "2026-11-27 10:00:00",
+        tz="UTC",
     )
 
-    assert file_path.exists()
-    assert file_path.suffix == ".parquet"
-    assert file_path.parent.name == "training"
-
-    loaded_dataframe = store.load_latest_feature_snapshot(
-        store_type="training",
+    # Insert an initial live feature row.
+    live_dataframe = pd.DataFrame(
+        {
+            "target_timestamp": [timestamp],
+            "forecast_temperature": [5.0],
+            "pedestrians_lag_168h": [400.0],
+            "target_pedestrians": [float("nan")],
+            "target_unverified": pd.Series(
+                [pd.NA],
+                dtype="boolean",
+            ),
+        }
     )
 
-    pd.testing.assert_frame_equal(
-        loaded_dataframe,
-        dataframe,
+    store.save_feature_rows(live_dataframe)
+
+    # Add the verified label for the same target timestamp.
+    label_dataframe = pd.DataFrame(
+        {
+            "target_timestamp": [timestamp],
+            "target_pedestrians": [450.0],
+            "target_unverified": [False],
+        }
     )
 
+    store.save_feature_rows(label_dataframe)
 
-def test_save_and_load_live_snapshot(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Test saving and loading a live feature snapshot."""
+    result = store.load_feature_store()
 
-    monkeypatch.setattr(
-        store,
-        "ROOT_DIR",
-        tmp_path,
-    )
+    assert len(result) == 1
+    assert result["target_timestamp"].is_unique
 
-    dataframe = create_test_dataframe()
+    assert result.iloc[0]["target_pedestrians"] == 450.0
+    assert not bool(result.iloc[0]["target_unverified"])
 
-    file_path = store.save_feature_snapshot(
-        dataframe,
-        store_type="live",
-    )
-
-    assert file_path.exists()
-    assert file_path.suffix == ".parquet"
-    assert file_path.parent.name == "live"
-
-    loaded_dataframe = store.load_latest_feature_snapshot(
-        store_type="live",
-    )
-
-    pd.testing.assert_frame_equal(
-        loaded_dataframe,
-        dataframe,
-    )
-
-
-def test_invalid_store_type_raises_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Test that an unknown feature store type raises an error."""
-
-    monkeypatch.setattr(
-        store,
-        "ROOT_DIR",
-        tmp_path,
-    )
-
-    dataframe = create_test_dataframe()
-
-    with pytest.raises(ValueError):
-        store.save_feature_snapshot(
-            dataframe,
-            store_type="invalid",
-        )
+    assert result.iloc[0]["forecast_temperature"] == 5.0
+    assert result.iloc[0]["pedestrians_lag_168h"] == 400.0

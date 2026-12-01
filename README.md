@@ -1,936 +1,136 @@
 # Zurich Footfall Forecast
 
-An MLOps project for forecasting hourly pedestrian traffic at **Bahnhofstrasse (Mitte), Zurich**.
+An MLOps project for forecasting hourly pedestrian traffic at **Bahnhofstrasse (Mitte), Zurich** (Hystreet sensor 329). The forecast is intended to support next-day operational decisions, such as shop staffing.
 
-The system follows a **Feature–Training–Inference (FTI)** architecture and predicts pedestrian traffic **24 hours ahead**.
+**Milestone:** MS3 — Feature and Training Pipelines. The inference pipeline, application deployment and monitoring are planned for MS4.
 
-At the current **MS3 milestone**, the project contains:
+The model uses a nominal 24-hour forecast horizon. The live feature pipeline prepares all hours of the next local calendar day; the actual lead time therefore depends on when the pipeline runs. The project has two performance targets on an out-of-time test set: MAE of at most 200 pedestrians per hour and at least 20% lower MAE than the weekly seasonal-naive baseline.
 
-- Automated live data ingestion
-- Historical feature backfill
-- Persistent feature storage on Google Cloud Storage
-- Scheduled feature generation
-- Automatic label backfill
-- Reproducible model training and evaluation
-- Seasonal-naive baseline evaluation
-- P10 / P50 / P90 quantile forecasts
-- MLflow experiment tracking with DagsHub
-- MLflow Model Registry
-- Champion model promotion
-- Scheduled automatic retraining
-- Automated tests
-- Reproducible dependency management with `uv`
+## 1. Architecture
 
-The inference pipeline and user-facing application are planned for MS4.
-
----
-
-## Project Goal
-
-The goal is to predict the hourly number of pedestrians passing:
-
-**Bahnhofstrasse (Mitte), Zurich**
-
-with a forecast horizon of:
-
-**24 hours ahead**
-
-The main use case is to provide a next-day pedestrian forecast that could support operational decisions such as shop staffing.
-
-The project target is:
-
-```text
-MAE <= 200 pedestrians/hour
-```
-
-The machine-learning model is evaluated against a seasonal-naive baseline that predicts the pedestrian count from the same hour one week earlier.
-
----
-
-## FTI Architecture
+The project follows the Feature–Training–Inference (FTI) architecture.
 
 ```mermaid
 flowchart LR
-    A[Hystreet Pedestrian Data] --> B[Feature Pipeline]
-    C[Open-Meteo Forecasts] --> B
-
-    B --> D[Google Cloud Storage Feature Store]
-
-    D --> E[Training Pipeline]
-
+    A[Hystreet / Open Data Zurich] --> C[Feature pipeline]
+    B[Open-Meteo] --> C
+    C --> D[(GCS Feature Store)]
+    D --> E[Training pipeline]
     E --> F[MLflow / DagsHub]
     E --> G[Model Registry]
-
-    G --> H[Champion Model]
-
-    H --> I[Inference Pipeline - MS4]
-    D --> I
-
-    J[GitHub Actions] --> B
+    G --> H[Champion model]
+    H -.-> I[Inference pipeline - MS4]
+    D -.-> I
+    J[GitHub Actions] --> C
     J --> E
 ```
 
-The three main parts are:
+- **Feature pipeline:** retrieves pedestrian and forecast weather data, builds historical and live features, and updates a persistent feature store. Verified pedestrian counts are added as labels when they become available.
+- **Training pipeline:** reads the feature store, trains and evaluates models, logs experiments, registers candidates and promotes a better model to champion.
+- **Inference pipeline (MS4):** will use the registered champion and live features to generate forecasts for the application.
 
-1. **Feature Pipeline**  
-   Retrieves live data, builds historical and live features, and stores them in GCS.
+### Technology stack
 
-2. **Training Pipeline**  
-   Reads the feature store, trains and evaluates models, logs experiments, and registers the best model.
+| Technology | Purpose |
+|---|---|
+| Python 3.11, pandas, NumPy | Data ingestion and feature engineering |
+| scikit-learn | Gradient boosting and quantile regression |
+| Google Cloud Storage (GCS), Parquet | Persistent feature storage across pipeline runs |
+| MLflow, DagsHub | Remote experiment tracking, model artifacts and registry |
+| GitHub Actions | Automated feature generation, testing and retraining |
+| uv, Docker, pytest | Locked dependencies, containerized execution and automated tests |
 
-3. **Inference Pipeline**  
-   Planned for MS4. It will load the champion model and produce live forecasts.
+GCS provides storage independent of ephemeral CI runners. DagsHub hosts MLflow so that runs and model versions remain available outside the training process. GitHub Actions automates both pipelines without requiring a continuously running local machine.
 
----
+## 2. Getting started
 
-# Data Sources
+### Prerequisites
 
-## Hystreet / Open Data Zurich
+- Git and [uv](https://docs.astral.sh/uv/). The project requires Python 3.11, which uv can install.
+- For the complete pipelines: a Google Cloud project, the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install), a GCS bucket and a [DagsHub](https://dagshub.com/) repository with MLflow access.
+- Docker is optional; the pipelines can be run directly with uv.
 
-Pedestrian measurements are loaded from the public Hystreet pedestrian-frequency dataset published by the City of Zurich.
+The source data is public. **The project's original GCS bucket is private**, so cloning the repository does not automatically grant access to the existing feature store or MLflow experiments. Tests can be run without these cloud accounts. To execute the complete pipelines independently, use your own cloud resources or request authorized access to the existing ones.
 
-Configured location:
+### Step 1 — Clone and install
 
-```text
-Location ID:   329
-Location name: Bahnhofstrasse (Mitte)
-```
-
-The ingestion pipeline:
-
-1. Downloads the current Hystreet dataset.
-2. Filters it to Bahnhofstrasse (Mitte).
-3. Converts timestamps to UTC.
-4. Sorts observations chronologically.
-5. Checks duplicate timestamps.
-6. Validates hourly continuity.
-7. Preserves the Hystreet verification status.
-
-The Hystreet source contains observations going back to 2021.
-
----
-
-## Open-Meteo Weather Forecasts
-
-Weather features are retrieved from Open-Meteo using the configured:
-
-```text
-Model: dwd_icon_d2
-```
-
-Three weather features are used:
-
-```text
-forecast_temperature
-forecast_precipitation
-forecast_weather_code
-```
-
-### Historical Weather
-
-Historical training data uses the Open-Meteo **Previous Runs API**.
-
-The configured variables use:
-
-```text
-*_previous_day1
-```
-
-which represents weather forecasts from approximately 24 hours before the target time.
-
-This is important because training should use weather information that would have been available at prediction time instead of observed future weather.
-
-### Live Weather
-
-The live pipeline uses the current Open-Meteo Forecast API and selects weather values for each future target hour.
-
-The live weather forecast can have a different effective lead time depending on when the pipeline runs.
-
-To make this difference transparent, newly generated live feature rows store the following metadata:
-
-```text
-weather_forecast_product
-weather_forecast_retrieved_at
-weather_forecast_lead_hours
-```
-
-For example:
-
-```text
-weather_forecast_product        open_meteo_live_forecast
-weather_forecast_retrieved_at   2026-11-29 10:10 UTC
-weather_forecast_lead_hours     23.82
-```
-
-`weather_forecast_retrieved_at` describes when this pipeline retrieved the forecast. It is not assumed to be the internal initialization time of the weather model.
-
-Historical backfills use:
-
-```text
-weather_forecast_product = open_meteo_previous_runs_day1
-weather_forecast_lead_hours = 24.0
-```
-
-The weather metadata columns are audit metadata and are **not model features**.
-
----
-
-# Historical Data Availability
-
-Although Hystreet pedestrian counts are available from 2021, the archived Open-Meteo forecasts used by this project are only available from:
-
-```text
-2024-01-20
-```
-
-Therefore, pedestrian observations before this date cannot be used for the current training dataset because equivalent historical day-ahead weather forecasts are unavailable.
-
-This means that a substantial part of the raw Hystreet history is intentionally excluded rather than replacing forecast weather with observed weather.
-
-A small number of historical rows also contain missing weather values. These rows remain in the feature store but are removed when constructing the clean training dataset.
-
----
-
-# Time Handling
-
-All technical timestamps used for:
-
-- joins
-- lags
-- targets
-- storage
-- weather matching
-
-are handled internally in:
-
-```text
-UTC
-```
-
-Calendar features are calculated in:
-
-```text
-Europe/Zurich
-```
-
-This keeps local hour, weekday, weekend, holidays, events, and daylight-saving-time behavior correct.
-
----
-
-# Feature Engineering
-
-For a prediction timestamp `t`, the target is:
-
-```text
-target_timestamp = t + 24 hours
-```
-
-The model therefore predicts pedestrian traffic exactly 24 hours into the future.
-
-## Model Feature Whitelist
-
-The model uses one fixed feature whitelist defined in:
-
-```text
-config/settings.yaml
-```
-
-The model features are:
-
-```text
-target_hour
-target_day_of_week
-target_is_weekend
-target_month
-
-pedestrians_lag_24h
-pedestrians_lag_168h
-
-pedestrians_mean_3h_lag24h
-pedestrians_mean_6h_lag24h
-pedestrians_mean_24h_lag24h
-
-forecast_temperature
-forecast_precipitation
-forecast_weather_code
-
-target_is_holiday
-target_is_street_parade_impact
-target_is_sechselaeuten
-```
-
-Raw input columns are not automatically passed to the model.
-
-This reduces the risk of accidental leakage and ensures that training and live inference use the same model schema.
-
----
-
-## Pedestrian Lag Features
-
-Two lag features are used:
-
-```text
-pedestrians_lag_24h
-pedestrians_lag_168h
-```
-
-### 24-hour lag
-
-For prediction time `t`:
-
-```text
-pedestrians_lag_24h = pedestrian count at t - 24h
-```
-
-### Weekly lag
-
-The weekly lag is defined relative to the **target timestamp**:
-
-```text
-pedestrians_lag_168h
-=
-pedestrian count 168 hours before target_timestamp
-```
-
-Because:
-
-```text
-target_timestamp = prediction timestamp + 24h
-```
-
-the value is available at prediction time.
-
-This corrected weekly lag is also used as the seasonal-naive baseline.
-
-Only verified pedestrian observations are allowed to enter lag and rolling features.
-
----
-
-## Rolling Features
-
-The model uses:
-
-```text
-pedestrians_mean_3h_lag24h
-pedestrians_mean_6h_lag24h
-pedestrians_mean_24h_lag24h
-```
-
-These rolling windows use only verified observations and end sufficiently far before the target to avoid future information.
-
----
-
-## Calendar Features
-
-Calendar features are generated for the future target timestamp:
-
-```text
-target_hour
-target_day_of_week
-target_is_weekend
-target_month
-```
-
----
-
-## Holiday Feature
-
-Public holidays for Zurich are represented by:
-
-```text
-target_is_holiday
-```
-
-The implementation uses the Python `holidays` package with:
-
-```text
-Country: CH
-Subdivision: ZH
-```
-
----
-
-## Event Features
-
-The project currently contains dedicated flags for:
-
-```text
-target_is_street_parade_impact
-target_is_sechselaeuten
-```
-
-The relevant dates are configured centrally in:
-
-```text
-config/settings.yaml
-```
-
----
-
-# Training Target
-
-The supervised target is:
-
-```text
-target_pedestrians
-```
-
-It represents the observed pedestrian count at:
-
-```text
-target_timestamp
-```
-
-The pipeline additionally stores:
-
-```text
-target_unverified
-```
-
-Only verified targets are allowed into model training.
-
----
-
-# Persistent Feature Store
-
-The project uses one persistent Parquet dataset stored on **Google Cloud Storage**:
-
-```text
-gs://zurich-footfall-feature-store/features/footfall_features.parquet
-```
-
-The key is:
-
-```text
-target_timestamp
-```
-
-Instead of generating disconnected local snapshots, both historical and live pipeline executions update the same persistent dataset.
-
-Incoming rows are upserted by `target_timestamp`.
-
-This means:
-
-- existing feature rows are preserved
-- new target timestamps are appended
-- existing rows can later receive a verified label
-- the training pipeline always reads the current feature-store state
-
----
-
-# Label Backfill
-
-Live feature rows are created before their future pedestrian target is known.
-
-For example:
-
-```text
-target_timestamp   = tomorrow 14:00
-target_pedestrians = missing
-```
-
-Once Hystreet later provides a verified observation for that target timestamp, a subsequent feature-pipeline run adds the target:
-
-```text
-target_pedestrians = verified observed count
-target_unverified  = False
-```
-
-This process is called **label backfill**.
-
-It allows live feature rows to automatically become future training examples.
-
-The label backfill runs whenever the live feature pipeline executes.
-
-Only verified Hystreet counts are used.
-
----
-
-# Live Feature Generation
-
-A live feature-pipeline run creates feature rows for **all target hours of the next local day**.
-
-The day is determined from the actual current time rather than the newest Hystreet timestamp because the Hystreet source can lag behind real time.
-
-For a normal 24-hour day, one run creates:
-
-```text
-24 live feature rows
-```
-
-The target hours cover the complete next day in:
-
-```text
-Europe/Zurich
-```
-
-The live pipeline also verifies that all required target weather values are available before storing the rows.
-
----
-
-# Data Quality and Reliability
-
-The pipelines validate:
-
-- required source columns
-- duplicate timestamps
-- hourly continuity
-- feature schema
-- target timestamps
-- verified target status
-- missing required weather values
-- live target-hour coverage
-
-Network requests use retries with backoff.
-
-For example, temporary Open-Meteo failures are retried multiple times before the pipeline fails.
-
-A scheduled run may still fail when an external API remains unreachable after all retry attempts. A later scheduled run can recover automatically without a code change.
-
----
-
-# Seasonal-Naive Baseline
-
-The baseline predicts:
-
-```text
-prediction(target hour)
-=
-observed pedestrian count at the same hour one week earlier
-```
-
-using:
-
-```text
-pedestrians_lag_168h
-```
-
-The current MS3 feature-store baseline statistics are:
-
-| Metric | Value |
-|---|---:|
-| Verified labeled rows | 24,456 |
-| Baseline rows | 24,456 |
-| Seasonal-naive MAE | **327.19** |
-| Mean hourly pedestrian count | **1,592.66** |
-| Peak hourly pedestrian count | **15,050** |
-
-These values provide context for the project success target of:
-
-```text
-MAE <= 200
-```
-
----
-
-# Training Pipeline
-
-The MS3 training pipeline is implemented under:
-
-```text
-src/footfall/training/
-```
-
-It performs the following process:
-
-```text
-GCS Feature Store
-        |
-        v
-Load verified complete rows
-        |
-        v
-Chronological split
-        |
-        +--> 70% Training
-        |
-        +--> 15% Validation
-        |
-        +--> 15% Test
-        |
-        v
-Train point model
-        |
-        v
-Train P10 / P50 / P90 models
-        |
-        v
-Evaluate candidate
-        |
-        v
-Log MLflow experiment
-        |
-        v
-Register candidate model
-        |
-        v
-Compare candidate with champion
-        |
-        v
-Promote better model
-```
-
-The test set is not used to decide which model becomes champion.
-
----
-
-# Leakage-Safe Data Split
-
-The data is sorted chronologically before splitting.
-
-The split is:
-
-```text
-70% training
-15% validation
-15% test
-```
-
-This is intentionally not a random split.
-
-Older observations are used for training and newer observations are used for validation and testing.
-
-This better reflects the real forecasting setting and avoids training on data that occurs after validation or test observations.
-
-As the feature store grows, the chronological split boundaries move automatically.
-
----
-
-# Main Model
-
-The point-forecast model is:
-
-```text
-HistGradientBoostingRegressor
-```
-
-with:
-
-```text
-loss          = absolute_error
-max_iter      = 200
-learning_rate = 0.05
-random_state  = 42
-```
-
-The fixed random state supports reproducibility.
-
-The main evaluation metric is:
-
-```text
-Mean Absolute Error (MAE)
-```
-
----
-
-# Probabilistic Forecasts
-
-In addition to the point forecast, the project trains three quantile models:
-
-```text
-P10
-P50
-P90
-```
-
-These provide an uncertainty interval rather than only one point estimate.
-
-Conceptually:
-
-```text
-P10 = low-demand scenario
-P50 = median forecast
-P90 = high-demand scenario
-```
-
-The P10–P90 interval represents a nominal 80% prediction interval.
-
-The pipeline evaluates:
-
-- P10 pinball loss
-- P50 pinball loss
-- P90 pinball loss
-- P10–P90 empirical coverage
-- fraction of rows where P10 <= P50 <= P90
-
----
-
-# Latest MS3 Reference Training Run
-
-A successful MS3 training run produced:
-
-```text
-Training rows:   17,066
-Validation rows:  3,657
-Test rows:        3,657
-```
-
-## Point Forecast Results
-
-| Dataset | Seasonal-naive MAE | Model MAE |
-|---|---:|---:|
-| Validation | 342.18 | **206.63** |
-| Test | 279.78 | **184.89** |
-
-The independent test-set result:
-
-```text
-MAE = 184.89
-```
-
-beats both:
-
-```text
-Seasonal-naive test baseline = 279.78
-Project target               = 200
-```
-
-The test set remains independent of champion selection.
-
----
-
-## Quantile Results
-
-| Metric | Validation | Test |
-|---|---:|---:|
-| P10–P90 coverage | 76.29% | 78.92% |
-| Ordered fraction | 97.92% | 98.91% |
-
-The empirical test coverage of the nominal 80% P10–P90 interval is:
-
-```text
-78.92%
-```
-
----
-
-# Experiment Tracking
-
-Experiment tracking is implemented with:
-
-```text
-MLflow
-```
-
-and hosted remotely using:
-
-```text
-DagsHub
-```
-
-The MLflow experiment is:
-
-```text
-zurich-footfall-training
-```
-
-Each training run logs:
-
-- model configuration
-- split fractions
-- validation MAE
-- test MAE
-- validation baseline MAE
-- test baseline MAE
-- quantile pinball losses
-- prediction-interval coverage
-- quantile ordering metrics
-- trained model artifacts
-- P10 / P50 / P90 artifacts
-
----
-
-# Model Registry
-
-The point model is registered as:
-
-```text
-zurich-footfall-model
-```
-
-The production candidate is managed using the MLflow alias:
-
-```text
-champion
-```
-
-Every new training run creates a registered candidate model version.
-
----
-
-# Champion Promotion
-
-Champion selection uses the **validation set only**.
-
-The current candidate and the existing champion are both evaluated on the **same current validation dataset**.
-
-This avoids comparing metrics from different historical validation windows.
-
-The promotion logic is:
-
-```text
-candidate validation MAE
-        vs.
-champion validation MAE
-on the same validation rows
-```
-
-If:
-
-```text
-candidate MAE < champion MAE
-```
-
-the `champion` alias is moved to the new model version.
-
-Otherwise, the previous champion remains unchanged.
-
-The test set is not used for model selection.
-
-In the MS3 reference run:
-
-```text
-Candidate validation MAE: 206.63
-Previous champion MAE:    207.55
-```
-
-Therefore the candidate was better and:
-
-```text
-Model version 5 promoted to champion.
-```
-
-This version number represents the reference run and can change after future scheduled retraining runs.
-
----
-
-# Automated Feature Pipeline
-
-The feature pipeline is defined in:
-
-```text
-.github/workflows/feature_pipeline.yml
-```
-
-It runs approximately every three hours.
-
-The workflow:
-
-```text
-Checkout repository
-        |
-        v
-Set up Python
-        |
-        v
-Install uv
-        |
-        v
-Install locked dependencies
-        |
-        v
-Run tests
-        |
-        v
-Authenticate to Google Cloud
-        |
-        v
-Run live feature pipeline
-        |
-        v
-Update persistent GCS feature store
-```
-
-Google Cloud authentication from GitHub Actions uses **Workload Identity Federation**.
-
-No long-lived Google service-account private key is stored in the repository.
-
-The workflow can also be triggered manually through GitHub Actions.
-
----
-
-# Automated Retraining
-
-The training workflow is defined in:
-
-```text
-.github/workflows/training_pipeline.yml
-```
-
-It supports:
-
-```text
-scheduled retraining
-+
-manual workflow_dispatch
-```
-
-The scheduled training pipeline runs weekly on Monday morning.
-
-Its main steps are:
-
-```text
-Checkout repository
-        |
-        v
-Set up Python
-        |
-        v
-Install uv
-        |
-        v
-Install locked dependencies
-        |
-        v
-Run tests
-        |
-        v
-Authenticate to GCP
-        |
-        v
-Read GCS feature store
-        |
-        v
-Train and evaluate models
-        |
-        v
-Log experiment to MLflow / DagsHub
-        |
-        v
-Register candidate
-        |
-        v
-Compare with champion
-        |
-        v
-Promote if better
-```
-
----
-
-# Running the Feature Pipeline Locally
-
-## Live Pipeline
+Copy the HTTPS clone URL from the repository's **Code** menu on GitHub. Replace the placeholder below with that URL.
 
 ```bash
-uv run python -m footfall.features.pipeline live
+git clone https://github.com/Deeliodas/MLOPS.git
+cd MLOPS
+uv python install 3.11
+uv sync --locked
 ```
 
-The command:
+If the repository is cloned into a differently named directory, use that directory instead of `MLOPS`. All commands below are executed from the repository root.
 
-1. loads Hystreet observations
-2. backfills newly verified labels
-3. determines the next local day
-4. loads required live weather forecasts
-5. creates all target-hour features
-6. validates the data
-7. upserts the rows into GCS
+### Step 2 — Run the tests
 
----
+```bash
+uv run pytest -v
+```
 
-## Historical Backfill
+The automated tests cover feature construction, temporal splits, feature schemas, label updates, storage, evaluation and model promotion. GCS and MLflow interactions used in unit tests are mocked; no cloud credentials are required for this step.
 
-Example:
+For a code review or local test-only setup, Steps 1–2 are sufficient.
+
+### Step 3 — Configure Google Cloud Storage
+
+For independent execution, create or select a Google Cloud project with billing and Cloud Storage enabled. Authenticate with an account authorized to create a bucket (or use a bucket created by your administrator).
+
+```bash
+gcloud auth login
+gcloud config set project YOUR_GCP_PROJECT_ID
+gcloud auth application-default login
+export GOOGLE_CLOUD_PROJECT=YOUR_GCP_PROJECT_ID
+```
+
+Create a private bucket with a globally unique name (replace the example name):
+
+```bash
+gcloud storage buckets create gs://YOUR_UNIQUE_BUCKET_NAME \
+  --project=YOUR_GCP_PROJECT_ID \
+  --location=EU \
+  --uniform-bucket-level-access
+```
+
+Alternatively, use an existing bucket. The identity used by the pipelines needs permission to read, create and overwrite objects in the bucket (for example, the bucket-level `roles/storage.objectAdmin` role). The training pipeline itself only needs read access to the feature store.
+
+In `config/settings.yaml`, replace the existing `bucket_name` with your own bucket name. Keep the existing object name and key:
+
+```yaml
+feature_store:
+  bucket_name: "YOUR_UNIQUE_BUCKET_NAME"
+  object_name: "features/footfall_features.parquet"
+  key_column: "target_timestamp"
+```
+
+This is an excerpt: update the corresponding values without deleting any other settings. The Parquet object will be created by the feature pipeline; it does not need to be uploaded manually.
+
+The Google Cloud Python client uses Application Default Credentials (ADC). `gcloud auth login` alone does not configure ADC. If you are authorized to use the original project bucket, keep the original configuration and skip bucket creation.
+
+### Step 4 — Configure MLflow / DagsHub
+
+Create a DagsHub repository (or use one you are authorized to write to) and obtain a personal access token. Use the MLflow tracking URI for that repository.
+
+```bash
+cp .env.example .env
+```
+
+Edit the local `.env` file and replace the placeholders:
+
+```dotenv
+MLFLOW_TRACKING_URI=https://dagshub.com/YOUR_USERNAME/YOUR_DAGSHUB_REPO.mlflow
+MLFLOW_TRACKING_USERNAME=YOUR_USERNAME
+MLFLOW_TRACKING_PASSWORD=YOUR_DAGSHUB_TOKEN
+```
+
+`src/footfall/common/config.py` loads `.env` from the repository root. Existing environment variables take precedence. The token must have permission to log experiments and create model versions in the selected DagsHub repository. Keep `.env` private; only `.env.example` with placeholders belongs in Git.
+
+### Step 5 — Initialize the feature store (historical backfill)
+
+On a new, empty bucket, run a historical backfill before training. The following range reproduces the historical backfill used during MS3 (subject to upstream data changes):
 
 ```bash
 uv run python -m footfall.features.pipeline backfill \
@@ -938,424 +138,176 @@ uv run python -m footfall.features.pipeline backfill \
   --end-date 2026-10-31
 ```
 
-The selected historical rows are written to the same persistent GCS feature store.
+The dates refer to target timestamps in UTC and the end date is inclusive. The command downloads Hystreet observations and archived weather forecasts, constructs feature rows and writes the persistent Parquet object to GCS. It may take longer than a normal live run because of the historical weather request.
 
----
+The archived weather product starts on 20 January 2024 for this project. Earlier pedestrian observations cannot be used as equivalent training examples. A very short backfill is not sufficient for the chronological split with temporal gaps.
 
-# Running the Training Pipeline Locally
+Check that the object was created (use your configured bucket name):
 
-Run:
+```bash
+gcloud storage ls gs://YOUR_UNIQUE_BUCKET_NAME/features/footfall_features.parquet
+```
+
+Do not repeat the full historical backfill before every training run. Overlapping backfills may replace previously stored non-null live feature values. Use a separate bucket for experiments or preserve the existing object before intentionally rebuilding it.
+
+### Step 6 — Run the live feature pipeline
+
+```bash
+uv run python -m footfall.features.pipeline live
+```
+
+This command updates previously missing or unverified labels, creates features for all hours of the next local calendar day and upserts them into the same GCS object. It normally creates 24 target rows (23 or 25 on daylight-saving transition days). Required live weather values must be available for all target hours.
+
+Newly created live rows do not yet contain observed pedestrian targets. Subsequent live runs add verified labels when they become available. This is feature generation, not model inference.
+
+### Step 7 — Train, evaluate and register models
 
 ```bash
 uv run python -m footfall.training.pipeline
 ```
 
-The command requires:
+The training pipeline loads verified and complete rows from GCS; it does not download the raw data or recompute features. It trains a point model and three quantile models, evaluates them, and logs results to the MLflow experiment `zurich-footfall-training` in your configured DagsHub repository.
 
-- access to the GCS feature store
-- configured MLflow/DagsHub credentials
+The point model is registered as `zurich-footfall-model`. The alias `champion` refers to the selected point model. The terminal output reports row counts, model and baseline MAE, quantile coverage and the promotion decision. In DagsHub, open the MLflow experiment to inspect the run, parameters, metrics, artifacts and registered model versions.
 
-The training pipeline reads the existing features from GCS. It does not recompute feature engineering.
+**Expected result:** a populated GCS feature store, a completed MLflow training run and a registered model version. The first successful candidate becomes champion if no champion exists. Later candidates replace it only if they improve validation MAE.
 
----
+## 3. Data and feature engineering
 
-# Google Cloud Authentication
+| Source | Data used |
+|---|---|
+| [Hystreet / Open Data Zurich](https://data.stadt-zuerich.ch/dataset/hystreet_fussgaengerfrequenzen) | Hourly pedestrian counts and verification status for Bahnhofstrasse (Mitte), location ID 329; observations available since 2021. |
+| [Open-Meteo Previous Runs API](https://open-meteo.com/en/docs/previous-runs-api) | Archived forecast temperature, precipitation and weather code, using `*_previous_day1`. |
+| [Open-Meteo Forecast API](https://open-meteo.com/en/docs) | Current forecasts for future target hours, using the configured `dwd_icon_d2` model. |
 
-The persistent feature store is private.
+Technical timestamps, joins and storage use UTC. Calendar features use `Europe/Zurich`, including daylight-saving time. For a nominal prediction timestamp `t`, the target timestamp is `t + 24h` and the supervised target is `target_pedestrians`.
 
-For local development, Google Application Default Credentials can be configured with:
+The model uses a whitelist of 15 features defined in `config/settings.yaml`:
 
-```bash
-gcloud auth application-default login
-```
+| Group | Model features |
+|---|---|
+| Calendar | `target_hour`, `target_day_of_week`, `target_is_weekend`, `target_month` |
+| Pedestrian lags | `pedestrians_lag_24h`, `pedestrians_lag_168h` |
+| Rolling means | `pedestrians_mean_3h_lag24h`, `pedestrians_mean_6h_lag24h`, `pedestrians_mean_24h_lag24h` |
+| Weather | `forecast_temperature`, `forecast_precipitation`, `forecast_weather_code` |
+| Holidays and events | `target_is_holiday`, `target_is_street_parade_impact`, `target_is_sechselaeuten` |
 
-The project uses keyless authentication in GitHub Actions through Google Cloud Workload Identity Federation.
+The 24-hour pedestrian lag is measured relative to `t` (i.e. 48 hours before the target). The weekly lag is measured relative to the **target timestamp**, i.e. `target_timestamp - 168h` (or `t - 144h`), and is also the baseline prediction. Rolling means end at `t - 24h`. Lag and rolling features use verified pedestrian counts only. Holiday flags are based on the canton of Zurich; event dates are configured centrally.
 
-Long-lived service-account key JSON files are not required for CI.
+Raw pedestrian counts, labels, timestamps and weather audit metadata are not model inputs. Historical forecast weather is used instead of observed future weather to reduce leakage risk. Live weather records include `weather_forecast_product`, `weather_forecast_retrieved_at` and `weather_forecast_lead_hours`; the retrieval timestamp is not the weather model's internal initialization time.
 
----
+### Persistent feature store and label updates
 
-# MLflow / DagsHub Authentication
-
-Remote MLflow tracking requires:
+The original project stores one Parquet object at:
 
 ```text
-MLFLOW_TRACKING_URI
-MLFLOW_TRACKING_USERNAME
-MLFLOW_TRACKING_PASSWORD
+gs://zurich-footfall-feature-store/features/footfall_features.parquet
 ```
 
-`MLFLOW_TRACKING_PASSWORD` contains the DagsHub access token and must never be committed.
+Historical and live rows share the unique key `target_timestamp`. Upserts append new timestamps and update existing rows with non-null incoming values; missing incoming values do not erase stored values. Label updates add only the verified target columns, preserving the stored model features. The training loader excludes rows with missing or unverified targets and incomplete model features.
 
-A safe local pattern is:
+## 4. Training, evaluation and model selection
 
-```bash
-export MLFLOW_TRACKING_URI="https://dagshub.com/<username>/MLOPS.mlflow"
-export MLFLOW_TRACKING_USERNAME="<username>"
+The point model is a scikit-learn `HistGradientBoostingRegressor` with `loss="absolute_error"`, `max_iter=200`, `learning_rate=0.05` and `random_state=42`. Three additional models use quantile loss for P10, P50 and P90. The P10–P90 range is a nominal 80% prediction interval; its empirical coverage, quantile ordering and pinball losses are evaluated.
 
-read -s "MLFLOW_TRACKING_PASSWORD?DagsHub token: "
-echo
-export MLFLOW_TRACKING_PASSWORD
-```
+The seasonal-naive baseline predicts the pedestrian count from exactly 168 hours before the target. Both the baseline and the model are evaluated on the same validation and test rows using Mean Absolute Error (MAE), in pedestrians per hour.
 
-Do not print the token to the terminal.
+### Chronological data split
 
-In GitHub Actions:
+Data is sorted by `target_timestamp` and split into 70% training, 15% validation and 15% test **before** applying the temporal gap. No random shuffling is used. The configured 24-hour forecast horizon plus a conservative 24-hour label availability buffer results in a 48-hour exclusion gap at each split boundary. Earlier split rows that fall within this gap are removed. This reduces temporal leakage risk without assuming that the actual historical label publication times are known.
 
-- non-secret MLflow configuration is stored as repository variables
-- the DagsHub token is stored as a GitHub repository secret
+The test set is not used for champion selection. The candidate and the existing champion are evaluated on the same current validation rows. The alias is changed only if the candidate's validation MAE is strictly lower (or no champion exists). Unexpected registry errors are not treated as a missing champion. As the dataset grows, split boundaries can move, so successive evaluations are not guaranteed to be statistically independent.
 
-No secret values belong in the repository.
+### Reference results
 
----
+An earlier successful MS3 training run, **before the temporal-gap change**, produced the following results. These are historical reference values, not the latest champion's verified metrics.
 
-# Testing
+| Metric | Validation | Test |
+|---|---:|---:|
+| Seasonal-naive MAE | 342.18 | 279.78 |
+| Point-model MAE | 206.63 | **184.89** |
+| P10–P90 empirical coverage | 76.29% | 78.92% |
+| Correctly ordered quantiles | 97.92% | 98.91% |
 
-Run the complete test suite with:
+The reference test MAE was 33.9% lower than the seasonal-naive baseline and below 200, meeting both original project targets in that run. Following the stricter temporal split, a later training run completed successfully. Consult its MLflow metrics for the updated performance rather than assuming the earlier numbers still apply.
 
-```bash
-uv run pytest -v
-```
+A separate historical feature-store baseline evaluation recorded 24,456 verified labeled rows, a baseline MAE of 327.19, a mean count of 1,592.66 and a peak count of 15,050. These figures describe that broader dataset, not the held-out test set above.
 
-Tests cover important behavior including:
+### Reproducibility and tracking
 
-- target timestamp generation
-- next-day live coverage
-- target-relative weekly lag
-- verified-only lag handling
-- rolling features
-- holiday features
-- event features
-- fixed model-feature schema
-- live feature generation
-- label backfill
-- storage behavior
-- training-data filtering
-- chronological splitting
-- model evaluation
-- champion promotion logic
+Each training run logs model parameters, split configuration, baseline and model metrics, quantile metrics and model artifacts in MLflow. The MS3 reproducibility extension records the Git commit SHA, feature-store URI, split dates and row counts, temporal gap and SHA-256 hash of the prepared training dataset. The run also stores `reproducibility/training_dataset.parquet`, `reproducibility/settings.json` and `reproducibility/uv.lock`.
 
-The registry tests use mocked MLflow components and do not require a real DagsHub connection.
+The snapshot preserves the prepared dataset used for the split even when GCS changes. To reproduce a run, use its recorded Git revision, configuration, locked dependencies and dataset snapshot rather than the latest feature store. The standard training command reads GCS; replaying a saved snapshot requires explicitly using that snapshot as the input. Use a clean Git checkout for reproducible local runs.
 
----
+## 5. Automation with GitHub Actions
 
-# Reproducibility
+| Workflow | Trigger | Responsibility |
+|---|---|---|
+| `.github/workflows/feature_pipeline.yml` | Approximately every 3 hours; manual dispatch | Live features and label updates; manual historical backfill |
+| `.github/workflows/training_pipeline.yml` | Mondays at 04:30 (Europe/Zurich); manual dispatch | Training, evaluation, MLflow logging and champion selection |
 
-The project uses:
+Both workflows install locked dependencies, run the unit tests and authenticate to Google Cloud before executing their pipeline. GCP authentication uses Workload Identity Federation (WIF), avoiding long-lived service-account keys.
 
-- `pyproject.toml`
-- `uv.lock`
-- fixed model parameters
-- `random_state=42`
-- chronological data splitting
-- central configuration
-- automated tests
-- persistent cloud feature storage
-- MLflow experiment tracking
-- registered model versions
+To run the existing workflows manually, use **GitHub → Actions → Feature Pipeline / Training Pipeline → Run workflow**, select the branch and, for a historical feature backfill, select `backfill` mode and supply the date range. Run feature backfill before training if the configured store is empty.
 
-to make model training reproducible and auditable.
+For an independently cloned or forked repository, local execution works with the setup above. To enable automation in your own GitHub repository, additionally:
 
-Dependencies are installed with:
+- Configure a GCP service account with the required bucket permissions and a WIF provider authorized for your GitHub repository. Allow that identity to impersonate the service account.
+- Replace `project_id`, `workload_identity_provider` and `service_account` in both workflow authentication steps with your own values. Keep the `id-token: write` permission.
+- Under **Settings → Secrets and variables → Actions**, create repository variables `MLFLOW_TRACKING_URI` and `MLFLOW_TRACKING_USERNAME`, plus the repository secret `DAGSHUB_TOKEN` (mapped to `MLFLOW_TRACKING_PASSWORD` by the training workflow).
+- Enable GitHub Actions in the repository. Trigger the workflows manually once to verify the configuration before relying on scheduled execution.
 
-```bash
-uv sync --locked
-```
+GitHub schedules are best-effort and may be delayed. Avoid simultaneous feature-store writers, including manual local backfills during scheduled feature runs.
 
----
+## 6. Docker
 
-# Docker
-
-The repository contains a Dockerfile for containerized execution.
-
-Build the image with:
+The repository contains a Dockerfile for Python 3.11 and locked dependencies. Build it from the repository root:
 
 ```bash
 docker build -t zurich-footfall .
 ```
 
-The project currently uses GitHub Actions directly for its scheduled feature and training pipelines.
+Verify the image without changing cloud data:
 
-Cloud storage and external experiment tracking mean that generated features and model metadata do not depend on the lifetime of a local container.
+```bash
+docker run --rm zurich-footfall \
+  uv run --no-sync python --version
 
----
-
-# Configuration
-
-Central configuration is stored in:
-
-```text
-config/settings.yaml
+docker run --rm zurich-footfall \
+  uv run --no-sync python -c "import footfall.features.pipeline; import footfall.training.pipeline; print('Imports successful')"
 ```
 
-It contains settings for:
+The default container command starts the live feature pipeline. Actual pipeline execution inside Docker additionally requires ADC available inside the container and the correct bucket configuration. Host credentials are not automatically available inside the image. Never bake credentials into the image. Rebuild after changing `config/settings.yaml` because the configuration is copied into the image.
 
-- Hystreet data source
-- sensor location
-- forecast horizon
-- model feature whitelist
-- pedestrian lags
-- rolling windows
-- timezone
-- weather provider
-- weather model
-- Open-Meteo endpoints
-- holidays and events
-- GCS feature store
-- training split configuration
+The scheduled workflows currently execute Python directly on GitHub Actions runners rather than using Docker.
 
----
-
-# Repository Structure
+## 7. Repository structure
 
 ```text
 MLOPS/
-├── .github/
-│   └── workflows/
-│       ├── feature_pipeline.yml
-│       └── training_pipeline.yml
-│
-├── config/
-│   └── settings.yaml
-│
-├── docs/
-│   ├── proposal.pdf
-│   ├── ms2_summary.pdf
-│   └── ms3_summary.pdf
-│
-├── src/
-│   └── footfall/
-│       ├── common/
-│       │   ├── config.py
-│       │   └── http.py
-│       │
-│       ├── features/
-│       │   ├── build_features.py
-│       │   ├── ingest.py
-│       │   ├── ingest_weather.py
-│       │   ├── pipeline.py
-│       │   └── store.py
-│       │
-│       ├── training/
-│       │   ├── baseline.py
-│       │   ├── data.py
-│       │   ├── evaluate.py
-│       │   ├── model.py
-│       │   ├── pipeline.py
-│       │   └── registry.py
-│       │
-│       └── inference/
-│
-├── tests/
-│   ├── test_build_features.py
-│   ├── test_pipeline.py
-│   ├── test_registry.py
-│   └── ...
-│
+├── .github/workflows/       # Feature and training automation
+├── config/settings.yaml     # Central data, feature and training configuration
+├── docs/                    # Milestone documentation
+├── src/footfall/
+│   ├── common/              # Configuration and HTTP retry helper
+│   ├── features/            # Ingestion, feature engineering, storage, pipeline
+│   └── training/            # Data split, models, evaluation, registry, tracking
+├── tests/                   # Automated unit tests
+├── .dockerignore
+├── .env.example             # Credential placeholders only
+├── .gitignore
 ├── Dockerfile
 ├── pyproject.toml
-├── README.md
-└── uv.lock
+├── uv.lock
+└── README.md
 ```
 
-`docs/ms3_summary.pdf` contains the MS3 milestone summary and the response to the MS2 reviewer feedback.
-
----
-
-# Secrets and Security
-
-Secrets must never be committed to Git.
-
-Examples include:
-
-```text
-DagsHub access tokens
-Google service-account keys
-private keys
-passwords
-.env files containing credentials
-```
-
-The repository `.gitignore` excludes local secret files and generated authentication artifacts.
-
-GitHub Actions uses:
-
-- GitHub repository secrets for sensitive values
-- repository variables for non-sensitive configuration
-- Google Workload Identity Federation for short-lived GCP authentication
-
-Before committing changes involving authentication or workflows, staged changes should be inspected for accidental credentials.
-
----
-
-# Current Limitations
-
-## Historical Weather Availability
-
-Equivalent archived day-ahead weather forecasts are not available before:
-
-```text
-2024-01-20
-```
-
-Therefore earlier Hystreet observations cannot currently be used for equivalent leakage-safe training.
-
----
-
-## Historical Missing Weather Values
-
-A small number of historical rows have missing weather values.
-
-These rows remain in the feature store for traceability but are removed by the training-data loader.
-
----
-
-## Live vs Historical Forecast Timing
-
-Historical training weather uses a fixed previous-day forecast.
-
-Live weather comes from the current Forecast API, so the effective forecast lead varies depending on execution time.
-
-The live pipeline now stores retrieval and lead-time metadata so this difference is visible and auditable.
-
-The retrieval timestamp is not claimed to be the internal weather-model initialization timestamp.
-
----
-
-## External API Availability
-
-Hystreet and Open-Meteo are external dependencies.
-
-Temporary failures are retried automatically, but a pipeline run can still fail if an external service remains unreachable after all retry attempts.
-
-Because the feature pipeline is scheduled repeatedly, a later successful run can recover and update the persistent feature store.
-
----
-
-## GitHub Actions Scheduling
-
-GitHub Actions scheduling is best-effort.
-
-A scheduled workflow may start later than its configured cron time.
-
----
-
-## Inference Pipeline
-
-MS3 implements the feature and training pipelines.
-
-The inference pipeline, prediction persistence, user interface, deployment, and monitoring are planned for MS4.
-
----
-
-# MS3 Implementation Status
-
-Implemented for MS3:
-
-- Persistent GCS feature store
-- Upsert by `target_timestamp`
-- Automatic live label backfill
-- Complete next-day live feature generation
-- Correct target-relative weekly lag
-- Verified-only lag and rolling features
-- Fixed model feature whitelist
-- Weather validation
-- HTTP retries with backoff
-- Weather forecast audit metadata
-- Leakage-safe chronological train/validation/test split
-- Seasonal-naive baseline
-- HistGradientBoosting point model
-- P10 / P50 / P90 quantile models
-- MLflow experiment tracking
-- DagsHub remote tracking
-- MLflow Model Registry
-- Same-validation-data champion comparison
-- Champion alias promotion
-- Scheduled automatic retraining
-- Automated GitHub Actions pipelines
-- Keyless GitHub-to-GCP authentication
-- Automated tests
-
----
-
-# Milestone Roadmap
-
-## MS1 – Project Proposal
-
-Completed.
-
-## MS2 – Feature Pipeline
-
-Completed.
-
-Main results:
-
-- automated ingestion
-- historical backfill
-- feature engineering
-- scheduled live pipeline
-- initial feature storage
-
-## MS3 – Training Pipeline
-
-Current milestone.
-
-Implemented:
-
-- persistent cloud feature store
-- automatic label updates
-- reproducible training pipeline
-- baseline evaluation
-- probabilistic forecasts
-- experiment tracking
-- model registry
-- champion selection
-- scheduled retraining
-
-## MS4 – Live System
-
-Planned.
-
-The final milestone will add:
-
-- inference pipeline
-- loading the current champion model
-- persistent live predictions
-- user interface
-- cloud deployment
-- monitoring and observability
-
----
-
-# Summary
-
-At MS3, the project now has two operational FTI components:
-
-```text
-Feature Pipeline
-        |
-        v
-Persistent GCS Feature Store
-        |
-        v
-Training Pipeline
-        |
-        v
-MLflow / DagsHub
-        |
-        v
-Model Registry
-        |
-        v
-Champion Model
-```
-
-The current reference model achieves:
-
-```text
-Test MAE:              184.89
-Seasonal-naive MAE:    279.78
-Project target:        <= 200
-```
-
-The next milestone will connect the registered champion model to the live inference pipeline.
+The central configuration contains the sensor, source URLs, time zone, weather model, forecast horizon, feature whitelist, event dates, feature-store location and training split settings. Milestone summaries and the project proposal belong in `docs/`.
+
+## 8. Current limitations and next steps
+
+- **Historical weather:** Hystreet data before 20 January 2024 is excluded from equivalent forecast-based training. Incomplete historical weather rows are reported and filtered from training; missing required live weather prevents live feature storage.
+- **Point-in-time availability:** historical weather uses approximately 24-hour archived forecasts; the live lead time varies. Retrieval metadata is not the true model issue time. Verified counts and the temporal buffer reduce leakage risk, but historical verification timestamps are unavailable, so exact point-in-time availability cannot be guaranteed.
+- **External services and schedules:** network requests use retries with backoff, but prolonged API outages, hourly source gaps or delayed GitHub Actions runs can still interrupt data collection. Subsequent live runs update pending labels but do not necessarily reconstruct every missed historical feature row.
+- **Storage and evaluation:** overlapping upserts may replace stored non-null values; the store is a single read-modify-write Parquet object. Moving validation windows may overlap across training runs. Quantile forecasts are trained independently and can cross. Event flags require maintenance as new dates become known.
+- **MS4:** connect live features and the registered champion to an inference pipeline, persist predictions, provide a user-facing application, deploy the system and monitor data and model behavior.

@@ -1,3 +1,4 @@
+
 import mlflow.sklearn
 import pandas as pd
 from mlflow import MlflowClient
@@ -24,8 +25,26 @@ def promote_if_best(
             MODEL_NAME,
             CHAMPION_ALIAS,
         )
-    except MlflowException:
-        # If no champion exists yet, promote the first registered model.
+
+    except MlflowException as error:
+
+        # Only handle errors that could indicate a missing alias.
+        if error.error_code not in {
+            "RESOURCE_DOES_NOT_EXIST",
+            "INVALID_PARAMETER_VALUE",
+        }:
+            raise
+
+        # Confirm that the registered model exists and
+        # does not already have a champion alias.
+        registered_model = client.get_registered_model(
+            MODEL_NAME
+        )
+
+        if CHAMPION_ALIAS in registered_model.aliases:
+            raise
+
+        # No champion exists yet.
         client.set_registered_model_alias(
             MODEL_NAME,
             CHAMPION_ALIAS,
@@ -39,7 +58,7 @@ def promote_if_best(
         f"models:/{MODEL_NAME}/{champion.version}"
     )
 
-    # Evaluate the champion on exactly the same validation data
+    # Evaluate the champion on the same validation data
     # as the newly trained candidate.
     champion_predictions = champion_model.predict(
         X_validation

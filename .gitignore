@@ -26,5 +26,18 @@ mlartifacts/
 mlruns/
 
 
-
 gha-creds-*.json
+
+
+# Python packaging
+*.egg-info/
+build/
+dist/
+
+# Testing
+.pytest_cache/
+
+# Local model artifacts
+models/
+*.pkl
+*.joblib

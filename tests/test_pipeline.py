@@ -53,12 +53,12 @@ def test_update_verified_targets_only_uses_verified_counts(
                 ]
             ),
             "target_pedestrians": [
-                None,
+                50.0,
                 None,
                 999.0,
             ],
             "target_unverified": [
-                None,
+                True,
                 None,
                 False,
             ],
@@ -129,3 +129,18 @@ def test_update_verified_targets_only_uses_verified_counts(
     assert not bool(
         update_dataframe.iloc[0]["target_unverified"]
     )
+    
+def test_update_verified_targets_with_empty_store(monkeypatch):
+    """A new feature store must not cause a pipeline failure."""
+
+    monkeypatch.setattr(
+        pipeline,
+        "load_feature_store",
+        lambda: pd.DataFrame(),
+    )
+
+    updated_count = pipeline.update_verified_targets(
+        pd.DataFrame()
+    )
+
+    assert updated_count == 0
