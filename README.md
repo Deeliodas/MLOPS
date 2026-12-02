@@ -218,20 +218,79 @@ Data is sorted by `target_timestamp` and split into 70% training, 15% validation
 
 The test set is not used for champion selection. The candidate and the existing champion are evaluated on the same current validation rows. The alias is changed only if the candidate's validation MAE is strictly lower (or no champion exists). Unexpected registry errors are not treated as a missing champion. As the dataset grows, split boundaries can move, so successive evaluations are not guaranteed to be statistically independent.
 
-### Reference results
 
-An earlier successful MS3 training run, **before the temporal-gap change**, produced the following results. These are historical reference values, not the latest champion's verified metrics.
+### MS3 training results
+
+The following results were obtained from a successful automated training run on 2 December 2026 using the chronological split with a 48-hour temporal gap.
+
+#### Dataset and chronological split
+
+The prepared dataset contained 24,452 rows before applying the temporal gaps. A total of 96 rows were excluded at the split boundaries to reduce temporal leakage risk.
+
+| Dataset | Rows | Start (UTC) | End (UTC) |
+|---|---:|---|---|
+| Training | 17,068 | 2024-01-20 | 2025-12-31 |
+| Validation | 3,620 | 2026-01-02 | 2026-06-04 |
+| Test | 3,668 | 2026-06-06 | 2026-11-30 |
+
+The temporal gap combines the nominal 24-hour forecast horizon with a conservative 24-hour label availability buffer. The actual separation between the remaining split boundaries is 49 hours.
+
+#### Model performance
 
 | Metric | Validation | Test |
 |---|---:|---:|
-| Seasonal-naive MAE | 342.18 | 279.78 |
-| Point-model MAE | 206.63 | **184.89** |
-| P10–P90 empirical coverage | 76.29% | 78.92% |
-| Correctly ordered quantiles | 97.92% | 98.91% |
+| Seasonal-naive MAE | 335.34 | 292.49 |
+| Point-model MAE | 202.98 | 199.39 |
+| Improvement over baseline | 39.47% | 31.83% |
+| P10–P90 empirical coverage | 77.18% | 79.28% |
+| Correctly ordered quantiles | 98.87% | 99.07% |
+| P10 pinball loss | 45.68 | 42.53 |
+| P50 pinball loss | 101.49 | 99.70 |
+| P90 pinball loss | 60.46 | 60.03 |
 
-The reference test MAE was 33.9% lower than the seasonal-naive baseline and below 200, meeting both original project targets in that run. Following the stricter temporal split, a later training run completed successfully. Consult its MLflow metrics for the updated performance rather than assuming the earlier numbers still apply.
+Both original project targets were achieved by the candidate model on the held-out test set:
 
-A separate historical feature-store baseline evaluation recorded 24,456 verified labeled rows, a baseline MAE of 327.19, a mean count of 1,592.66 and a peak count of 15,050. These figures describe that broader dataset, not the held-out test set above.
+- MAE of at most 200 pedestrians per hour: achieved (199.39).
+- At least 20% improvement over the seasonal-naive baseline: achieved (31.83%).
+
+The empirical test coverage of the nominal 80% P10–P90 prediction interval is 79.28%.
+
+#### Champion selection
+
+| Model | Validation MAE |
+|---|---:|
+| Existing champion (version 5) | 198.88 |
+| New candidate (version 8) | 202.98 |
+
+Both models were evaluated on the same validation rows. Since the candidate did not improve validation MAE, model version 5 retained the `champion` alias.
+
+The reported test metrics belong to candidate version 8, not to the current champion. The test set was not used for champion selection.
+
+#### Experiment reference
+
+- Training date: 2 December 2026
+- Git commit: `db2b0e28f1`
+- MLflow experiment: `zurich-footfall-training`
+- MLflow run ID: `44cc156c08764592b03c1846acd12c8e`
+- Registered candidate: version 8
+- Champion: version 5
+- Run status: FINISHED
+
+The run also successfully stored the prepared training dataset, configuration and dependency lockfile as reproducibility artifacts.
+
+#### Historical baseline statistics
+
+A separate historical feature-store baseline evaluation recorded:
+
+| Metric | Value |
+|---|---:|
+| Verified labeled rows | 24,456 |
+| Seasonal-naive MAE | 327.19 |
+| Mean hourly pedestrian count | 1,592.66 |
+| Peak hourly pedestrian count | 15,050 |
+
+These historical statistics describe the broader dataset used in that evaluation, not the held-out test set of the current reference run.
+
 
 ### Reproducibility and tracking
 
@@ -306,7 +365,8 @@ The central configuration contains the sensor, source URLs, time zone, weather m
 
 ## 8. Current limitations and next steps
 
-- **Historical weather:** Hystreet data before 20 January 2024 is excluded from equivalent forecast-based training. Incomplete historical weather rows are reported and filtered from training; missing required live weather prevents live feature storage.
+
+- **Historical weather:** Hystreet pedestrian observations are available from September 2021, but equivalent archived day-ahead weather forecasts are only available from 20 January 2024. According to the MS2 review, approximately 45% of the original hourly observations were therefore excluded from training. This loss of historical data is accepted to avoid using observed future weather as model input. Incomplete historical weather rows are reported and filtered from training; missing required live weather prevents live feature storage.
 - **Point-in-time availability:** historical weather uses approximately 24-hour archived forecasts; the live lead time varies. Retrieval metadata is not the true model issue time. Verified counts and the temporal buffer reduce leakage risk, but historical verification timestamps are unavailable, so exact point-in-time availability cannot be guaranteed.
 - **External services and schedules:** network requests use retries with backoff, but prolonged API outages, hourly source gaps or delayed GitHub Actions runs can still interrupt data collection. Subsequent live runs update pending labels but do not necessarily reconstruct every missed historical feature row.
 - **Storage and evaluation:** overlapping upserts may replace stored non-null values; the store is a single read-modify-write Parquet object. Moving validation windows may overlap across training runs. Quantile forecasts are trained independently and can cross. Event flags require maintenance as new dates become known.
