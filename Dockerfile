@@ -1,6 +1,4 @@
-# Docker image for the Zurich footfall feature pipeline.
-# It installs the project dependencies, copies the source code and configuration,
-# and runs the live feature pipeline by default when the container starts.
+# Docker image for the Zurich Footfall Forecast dashboard.
 FROM python:3.11-slim
 
 WORKDIR /app
@@ -13,4 +11,6 @@ COPY config ./config
 
 RUN uv sync --locked --no-dev
 
-CMD ["uv", "run", "--no-sync", "python", "-m", "footfall.features.pipeline", "live"]
+EXPOSE 8080
+
+CMD ["sh", "-c", "exec uv run --no-sync streamlit run src/footfall/app.py --server.address=0.0.0.0 --server.port=${PORT:-8080} --server.headless=true"]
