@@ -3,8 +3,10 @@
 # the resulting feature rows in the persistent feature store.
 
 import argparse
+import warnings
 
 import pandas as pd
+import requests
 
 from footfall.common.config import SETTINGS
 from footfall.features.build_features import (
@@ -34,10 +36,14 @@ LIVE_WEATHER_PRODUCT = (
 def run_backfill(
     start_date: str,
     end_date: str,
-) -> None:
+    *,
+    missing_only: bool = False,
+    pedestrian_dataframe: pd.DataFrame | None = None,
+) -> int:
     """Build and store historical training features for a given date range."""
 
-    pedestrian_dataframe = ingest_pedestrian_data()
+    if pedestrian_dataframe is None:
+        pedestrian_dataframe = ingest_pedestrian_data()
 
     weather_dataframe = load_historical_weather(
         start_date=start_date,
@@ -73,6 +79,19 @@ def run_backfill(
         )
     ].copy()
 
+    if missing_only:
+        existing = load_feature_store()
+        if not existing.empty:
+            feature_dataframe = feature_dataframe[
+                ~feature_dataframe["target_timestamp"].isin(
+                    existing["target_timestamp"]
+                )
+            ].copy()
+
+    if feature_dataframe.empty:
+        print(f"No new historical rows for {start_date} to {end_date}.")
+        return 0
+
     # Historical weather uses Open-Meteo previous_day1,
     # which represents a fixed 24-hour forecast lead.
     # These columns are metadata and are not model features.
@@ -100,6 +119,63 @@ def run_backfill(
         f"Saved {len(feature_dataframe)} training feature rows "
         f"to {feature_store_path}"
     )
+
+    return len(feature_dataframe)
+
+
+def recover_missing_days(
+    pedestrian_dataframe: pd.DataFrame,
+    reference_timestamp: pd.Timestamp,
+) -> int:
+    """Recover missing hourly rows in the last seven completed UTC days."""
+
+    if pedestrian_dataframe.empty:
+        return 0
+
+    today = pd.Timestamp(reference_timestamp).tz_convert("UTC").normalize()
+    latest_observation = pedestrian_dataframe["timestamp"].max()
+    existing = load_feature_store()
+    stored_timestamps = pd.DatetimeIndex(
+        pd.to_datetime(existing.get("target_timestamp", []), utc=True)
+    )
+
+    recovered_rows = 0
+    recovery_days = SETTINGS["feature_store"]["recovery_days"]
+
+    for day in pd.date_range(
+        today - pd.Timedelta(days=recovery_days),
+        today - pd.Timedelta(days=1),
+        freq="D",
+    ):
+        expected = pd.date_range(day, periods=24, freq="h")
+
+        # The source may not yet contain the entire day. Try again next run.
+        if latest_observation < expected[-1]:
+            continue
+
+        missing = expected.difference(stored_timestamps)
+        if missing.empty:
+            continue
+
+        date_string = day.date().isoformat()
+        print(f"Recovering {date_string}: {len(missing)} missing hours.")
+
+        # Preserve existing live features; use the downloaded Hystreet data again.
+        try:
+            recovered_rows += run_backfill(
+                start_date=date_string,
+                end_date=date_string,
+                missing_only=True,
+                pedestrian_dataframe=pedestrian_dataframe,
+            )
+        except (requests.RequestException, ValueError) as error:
+            warnings.warn(
+                f"Historical recovery failed for {date_string}; "
+                f"will retry in a later live run: {error}",
+                RuntimeWarning,
+            )
+
+    return recovered_rows
 
 
 def update_verified_targets(
@@ -395,6 +471,13 @@ def run_live_pipeline() -> pd.DataFrame:
         f"to {feature_store_path}"
     )
 
+    # Recover historical gaps after storing the next-day features.
+    recovered_rows = recover_missing_days(
+        pedestrian_dataframe,
+        current_timestamp,
+    )
+    print(f"Recovered {recovered_rows} historical feature rows.")
+
     return live_features
 
 
@@ -429,6 +512,12 @@ def parse_arguments() -> argparse.Namespace:
         help="Backfill end date in YYYY-MM-DD format.",
     )
 
+    backfill_parser.add_argument(
+        "--missing-only",
+        action="store_true",
+        help="Insert only missing timestamps; preserve existing features.",
+    )
+
     subparsers.add_parser(
         "live",
         help="Build live features for the next local day.",
@@ -446,6 +535,7 @@ def main() -> None:
         run_backfill(
             start_date=arguments.start_date,
             end_date=arguments.end_date,
+            missing_only=arguments.missing_only,
         )
 
     elif arguments.mode == "live":

@@ -38,16 +38,24 @@ def test_feature_store_upsert_preserves_features(monkeypatch):
     fake_blob = Mock()
     stored_data = {}
 
-    def upload_from_file(file, content_type):
+    def upload_from_file(file, content_type, if_generation_match):
+        assert if_generation_match == stored_data.get("generation", 0)
         stored_data["parquet"] = file.read()
+        stored_data["generation"] = if_generation_match + 1
+
+    def reload():
+        fake_blob.generation = stored_data["generation"]
+
+    def download_as_bytes(if_generation_match):
+        assert if_generation_match == stored_data["generation"]
+        return stored_data["parquet"]
 
     fake_blob.exists.side_effect = (
         lambda: "parquet" in stored_data
     )
 
-    fake_blob.download_as_bytes.side_effect = (
-        lambda: stored_data["parquet"]
-    )
+    fake_blob.reload.side_effect = reload
+    fake_blob.download_as_bytes.side_effect = download_as_bytes
 
     fake_blob.upload_from_file.side_effect = upload_from_file
 
@@ -91,6 +99,7 @@ def test_feature_store_upsert_preserves_features(monkeypatch):
 
     result = store.load_feature_store()
 
+    assert result.attrs["feature_store_generation"] == "2"
     assert len(result) == 1
     assert result["target_timestamp"].is_unique
 

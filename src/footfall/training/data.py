@@ -1,13 +1,16 @@
+from datetime import date
+
 import pandas as pd
 
 from footfall.common.config import SETTINGS
 from footfall.features.store import load_feature_store
 
 
-def load_training_data() -> pd.DataFrame:
+def load_training_data(as_of: str | None = None) -> pd.DataFrame:
     """Load and prepare verified, complete rows for model training."""
 
     dataframe = load_feature_store()
+    generation = dataframe.attrs.get("feature_store_generation")
 
     model_columns = SETTINGS["features"]["model_columns"]
 
@@ -25,6 +28,11 @@ def load_training_data() -> pd.DataFrame:
             f"Missing required training columns: {sorted(missing_columns)}"
         )
 
+    if as_of is not None:
+        # Include target timestamps up to the end of the given UTC date.
+        cutoff = pd.Timestamp(date.fromisoformat(as_of), tz="UTC") + pd.Timedelta(days=1)
+        dataframe = dataframe[dataframe["target_timestamp"] < cutoff].copy()
+
     # Keep only rows for which the true pedestrian count is already known.
     dataframe = dataframe[
         dataframe["target_pedestrians"].notna()
@@ -32,7 +40,7 @@ def load_training_data() -> pd.DataFrame:
 
     #Use only verified pedestrian counts as training targets.
     dataframe = dataframe[
-        ~dataframe["target_unverified"].astype(bool)
+        dataframe["target_unverified"].eq(False).fillna(False)
     ].copy()
 
     #Remove rows with incomplete model features.
@@ -44,7 +52,34 @@ def load_training_data() -> pd.DataFrame:
         "target_timestamp"
     ).reset_index(drop=True)
 
-    return dataframe[required_columns].copy()
+    result = dataframe[required_columns].copy()
+    result.attrs["feature_store_generation"] = generation
+    return result
+
+
+def ensure_training_data_fresh(
+    dataframe: pd.DataFrame,
+    reference_timestamp: pd.Timestamp | None = None,
+) -> None:
+    """Reject current training when the latest usable label is too old."""
+
+    now = (
+        pd.Timestamp.now(tz="UTC")
+        if reference_timestamp is None
+        else reference_timestamp
+    )
+    latest_label = dataframe["target_timestamp"].max()
+    max_age = pd.Timedelta(
+        hours=SETTINGS["training"]["max_label_age_hours"]
+    )
+
+    if pd.isna(latest_label) or now - latest_label > max_age:
+        raise ValueError(
+            f"Training data is stale: newest usable label {latest_label}, "
+            f"maximum age {max_age}. Run the feature pipeline first."
+        )
+
+    print(f"Latest usable label: {latest_label} (age: {now - latest_label}).")
 
 
 

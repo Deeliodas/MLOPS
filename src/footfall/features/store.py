@@ -114,11 +114,18 @@ def load_feature_store() -> pd.DataFrame:
     if not blob.exists():
         return pd.DataFrame()
 
-    parquet_bytes = blob.download_as_bytes()
-
-    return pd.read_parquet(
-        BytesIO(parquet_bytes)
+    # Pin the download to the generation whose metadata we read.
+    # A concurrent replacement causes a precondition error, not a mixed version.
+    blob.reload()
+    generation = int(blob.generation)
+    parquet_bytes = blob.download_as_bytes(
+        if_generation_match=generation,
     )
+
+    dataframe = pd.read_parquet(BytesIO(parquet_bytes))
+    dataframe.attrs["feature_store_generation"] = str(generation)
+
+    return dataframe
 
 
 def save_feature_rows(
@@ -144,6 +151,9 @@ def save_feature_rows(
     )
 
     existing_dataframe = load_feature_store()
+    existing_generation = int(
+        existing_dataframe.attrs.get("feature_store_generation", 0)
+    )
 
     if existing_dataframe.empty:
         combined_dataframe = new_rows
@@ -175,6 +185,9 @@ def save_feature_rows(
         .reset_index(drop=True)
     )
 
+    # The generation describes the object we read, not the new object.
+    combined_dataframe.attrs.clear()
+
     # Write the complete DataFrame into an in-memory Parquet file.
     parquet_buffer = BytesIO()
 
@@ -191,6 +204,7 @@ def save_feature_rows(
     blob.upload_from_file(
         parquet_buffer,
         content_type="application/octet-stream",
+        if_generation_match=existing_generation,
     )
 
     bucket_name = SETTINGS["feature_store"]["bucket_name"]

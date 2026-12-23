@@ -32,6 +32,7 @@ def get_with_retry(
             if attempt == max_attempts:
                 break
 
+            # Exponential Backoff: The wait time doubles after each failed attempt.
             wait_seconds = backoff_seconds * (2 ** (attempt - 1))
 
             print(

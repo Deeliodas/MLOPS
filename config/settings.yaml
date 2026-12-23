@@ -102,6 +102,7 @@ feature_store:
   bucket_name: "zurich-footfall-feature-store"
   object_name: "features/footfall_features.parquet"
   key_column: "target_timestamp"
+  recovery_days: 7
 
   directory: "data/features"
   filename_prefix: "footfall_features"
@@ -112,3 +113,30 @@ training:
   train_fraction: 0.7
   validation_fraction: 0.15
   label_availability_buffer_hours: 24
+  max_label_age_hours: 72
+
+  model:
+    loss: "absolute_error"
+    max_iter: 200
+    learning_rate: 0.05
+    random_state: 42
+
+  quantiles:
+    p10: 0.10
+    p50: 0.50
+    p90: 0.90
+
+prediction_store:
+  object_name: "predictions/footfall_predictions.parquet"
+  max_feature_age_hours: 12
+  max_prediction_age_hours: 9
+
+monitoring:
+  lookback_days: 30
+  drift_window_days: 7
+  min_verified_rows: 24
+  drift_mae_increase_fraction: 0.20
+  mae_target: 200
+  coverage_lower: 0.70
+  coverage_upper: 0.90
+

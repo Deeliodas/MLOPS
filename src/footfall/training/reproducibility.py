@@ -35,6 +35,7 @@ def log_training_metadata(
     train_dataframe: pd.DataFrame,
     validation_dataframe: pd.DataFrame,
     test_dataframe: pd.DataFrame,
+    as_of: str | None = None,
 ) -> None:
     """Log data, configuration and split metadata to MLflow."""
 
@@ -57,6 +58,15 @@ def log_training_metadata(
         {
             "git_commit_sha": get_git_commit_sha(),
             "feature_store_uri": feature_store_uri,
+            "feature_store_generation": (
+                dataframe.attrs.get("feature_store_generation") or "unknown"
+            ),
+            "training_as_of": as_of or "latest",
+            "github_run_id": os.getenv("GITHUB_RUN_ID") or "local",
+            "github_run_attempt": os.getenv("GITHUB_RUN_ATTEMPT") or "local",
+            "github_ref": os.getenv("GITHUB_REF") or "local",
+            "github_repository": os.getenv("GITHUB_REPOSITORY") or "local",
+            "github_workflow": os.getenv("GITHUB_WORKFLOW") or "local",
             "dataset_rows": len(dataframe),
             "feature_count": len(
                 SETTINGS["features"]["model_columns"]

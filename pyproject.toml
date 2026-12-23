@@ -19,6 +19,8 @@ dependencies = [
     "google-cloud-storage",
     "scikit-learn>=1.9.1",
     "mlflow>=3.18.0",
+    "streamlit>=1.50",
+    "altair>=5",
 ]
 
 [dependency-groups]

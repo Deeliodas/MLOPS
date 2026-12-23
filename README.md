@@ -2,7 +2,7 @@
 
 An MLOps project for forecasting hourly pedestrian traffic at **Bahnhofstrasse (Mitte), Zurich** (Hystreet sensor 329). The forecast is intended to support next-day operational decisions, such as shop staffing.
 
-**Milestone:** MS3 — Feature and Training Pipelines. The inference pipeline, application deployment and monitoring are planned for MS4.
+**Milestone:** MS4 in progress — review corrections and live-system code are implemented. The November backfill and feature pipeline were verified locally on 23 December 2026. Champion migration, automated inference and the deployed UI still require production verification.
 
 The model uses a nominal 24-hour forecast horizon. The live feature pipeline prepares all hours of the next local calendar day; the actual lead time therefore depends on when the pipeline runs. The project has two performance targets on an out-of-time test set: MAE of at most 200 pedestrians per hour and at least 20% lower MAE than the weekly seasonal-naive baseline.
 
@@ -18,16 +18,22 @@ flowchart LR
     D --> E[Training pipeline]
     E --> F[MLflow / DagsHub]
     E --> G[Model Registry]
-    G --> H[Champion model]
-    H -.-> I[Inference pipeline - MS4]
-    D -.-> I
+    G --> H[Champion and run-specific quantiles]
+    H --> I[Batch inference pipeline]
+    D --> I
+    I --> P[(GCS Prediction history)]
     J[GitHub Actions] --> C
     J --> E
+    C --> I
+    P --> M[Monitoring]
+    D --> M
+    P --> U[Streamlit UI on Cloud Run]
+    M --> U
 ```
 
 - **Feature pipeline:** retrieves pedestrian and forecast weather data, builds historical and live features, and updates a persistent feature store. Verified pedestrian counts are added as labels when they become available.
 - **Training pipeline:** reads the feature store, trains and evaluates models, logs experiments, registers candidates and promotes a better model to champion.
-- **Inference pipeline (MS4):** will use the registered champion and live features to generate forecasts for the application.
+- **Inference pipeline:** resolves the champion once, loads its three linked quantile models, predicts the next local day, and persists timestamped forecasts in GCS. The read-only Streamlit dashboard displays the latest complete forecast and monitoring results.
 
 ### Technology stack
 
@@ -39,6 +45,7 @@ flowchart LR
 | MLflow, DagsHub | Remote experiment tracking, model artifacts and registry |
 | GitHub Actions | Automated feature generation, testing and retraining |
 | uv, Docker, pytest | Locked dependencies, containerized execution and automated tests |
+| Streamlit, Altair, Cloud Run | Read-only forecast dashboard and cloud deployment |
 
 GCS provides storage independent of ephemeral CI runners. DagsHub hosts MLflow so that runs and model versions remain available outside the training process. GitHub Actions automates both pipelines without requiring a continuously running local machine.
 
@@ -71,7 +78,7 @@ If the repository is cloned into a differently named directory, use that directo
 uv run pytest -v
 ```
 
-The automated tests cover feature construction, temporal splits, feature schemas, label updates, storage, evaluation and model promotion. GCS and MLflow interactions used in unit tests are mocked; no cloud credentials are required for this step.
+The automated tests cover feature construction, temporal splits, feature schemas, label updates, storage, evaluation and model promotion. Unit tests mock external services. The training smoke test uses synthetic features and a temporary local SQLite MLflow store. No cloud credentials are required to run the tests.
 
 For a code review or local test-only setup, Steps 1–2 are sufficient.
 
@@ -156,7 +163,7 @@ Do not repeat the full historical backfill before every training run. Overlappin
 uv run python -m footfall.features.pipeline live
 ```
 
-This command updates previously missing or unverified labels, creates features for all hours of the next local calendar day and upserts them into the same GCS object. It normally creates 24 target rows (23 or 25 on daylight-saving transition days). Required live weather values must be available for all target hours.
+This command updates previously missing or unverified labels, creates features for all hours of the next local calendar day and upserts them into the same GCS object. It then checks the last seven completed UTC days, recovering missing hours with archived forecasts when the source contains the complete day. Existing live rows are preserved. Historical API failures are warned about and retried on future live runs. It normally creates 24 target rows (23 or 25 on daylight-saving transition days). Required live weather values must be available for all target hours.
 
 Newly created live rows do not yet contain observed pedestrian targets. Subsequent live runs add verified labels when they become available. This is feature generation, not model inference.
 
@@ -168,9 +175,56 @@ uv run python -m footfall.training.pipeline
 
 The training pipeline loads verified and complete rows from GCS; it does not download the raw data or recompute features. It trains a point model and three quantile models, evaluates them, and logs results to the MLflow experiment `zurich-footfall-training` in your configured DagsHub repository.
 
-The point model is registered as `zurich-footfall-model`. The alias `champion` refers to the selected point model. The terminal output reports row counts, model and baseline MAE, quantile coverage and the promotion decision. In DagsHub, open the MLflow experiment to inspect the run, parameters, metrics, artifacts and registered model versions.
+Only the production GitHub Actions training workflow on main may register a point model as `zurich-footfall-model` or change the `champion` alias. Local training logs a run and models but does not change the registry. The terminal output reports row counts, model and baseline MAE, quantile coverage and the promotion decision. In DagsHub, open the MLflow experiment to inspect the run, parameters, metrics, artifacts and registered model versions.
 
-**Expected result:** a populated GCS feature store, a completed MLflow training run and a registered model version. The first successful candidate becomes champion if no champion exists. Later candidates replace it only if they improve validation MAE.
+**Expected result:** a completed MLflow training run. In the production workflow a candidate is also registered; promotion requires beating the weekly baseline and, if present, the incumbent champion on current validation rows. The active champion's MAE on the current test rows is logged separately.
+
+For historical experiments without promotion:
+
+```bash
+uv run python -m footfall.training.pipeline --as-of 2026-11-30
+```
+
+This filters the current store to target timestamps through that UTC date, inclusive. It does not reproduce the exact historical state of the mutable object or label publication times. For exact dataset reproduction use the saved prepared training snapshot.
+
+To fill the November 2026 gap without replacing existing features:
+
+```bash
+uv run python -m footfall.features.pipeline backfill \
+  --start-date 2026-11-02 --end-date 2026-11-26 --missing-only
+```
+
+Do not run a local backfill at the same time as a scheduled or manual feature workflow.
+
+The gap recovery was checked on 23 December 2026: all 600 expected UTC hours from 2–26 November were present, verified, and complete for training, with no duplicate timestamps. Feature-store generation at that check: `1798056930406714`.
+
+### Step 8 — Generate forecasts
+
+Once a traceable champion with all three run-specific quantile model URIs exists:
+
+```bash
+uv run python -m footfall.features.pipeline live
+uv run python -m footfall.inference
+uv run python -m footfall.monitoring
+```
+
+Do not run these local write jobs concurrently with the scheduled feature/inference workflow.
+
+The inference pipeline requires all hours of tomorrow (23/24/25 at daylight-saving transitions), live weather retrieved within the configured 12 hours, and complete calendar/weather features. Missing historical pedestrian features are handled by the regressor's native NaN support and explicitly counted in the forecast, rather than hidden. This is a known training/serving difference.
+
+Four models are loaded: the immutable registered point-model version resolved from the champion alias and the exact model URIs for P10, P50 and P90 recorded on its originating MLflow run. Quantile crossings are corrected by sorting the three non-negative values; raw crossing indicators are stored. The point forecast is independent of P50 and is clipped at zero. The test metrics in the training run are for the original model outputs before these serving corrections.
+
+Each complete hourly batch is stored in `gs://zurich-footfall-feature-store/predictions/footfall_predictions.parquet`, separately from training features. The batch ID, issue time, target timestamps, model version, run ID, feature-store generation, forecast values, baseline and quality indicators identify what was served. No forecasts are used as training labels.
+
+### Step 9 — Open the local dashboard
+
+```bash
+uv run streamlit run src/footfall/app.py
+```
+
+Open the local URL printed by Streamlit. ADC with read access to the feature/prediction bucket is sufficient. The UI does not need the MLflow token or write permissions. It never combines rows from different batches and does not present an older target day as tomorrow. The latest prediction batch is marked stale after nine hours.
+
+The monitoring tab compares the latest issued pre-target forecast for each hour with the corresponding verified Hystreet observation, for the most recent 30 days. It reports live MAE, interval coverage, baseline MAE on the same comparable hours and raw quantile crossings. A simple performance drift alert compares two non-overlapping seven-day windows if both contain at least 24 verified hours. An increase of more than 20% triggers an alert. This is a performance indicator, not a statistical test of input or concept drift. Until verified outcomes arrive, monitoring explicitly reports that results are pending.
 
 ## 3. Data and feature engineering
 
@@ -208,7 +262,7 @@ Historical and live rows share the unique key `target_timestamp`. Upserts append
 
 ## 4. Training, evaluation and model selection
 
-The point model is a scikit-learn `HistGradientBoostingRegressor` with `loss="absolute_error"`, `max_iter=200`, `learning_rate=0.05` and `random_state=42`. Three additional models use quantile loss for P10, P50 and P90. The P10–P90 range is a nominal 80% prediction interval; its empirical coverage, quantile ordering and pinball losses are evaluated.
+Model hyperparameters and quantile levels are defined in `config/settings.yaml` and logged directly from that configuration. The point model is a scikit-learn `HistGradientBoostingRegressor` with `loss="absolute_error"`, `max_iter=200`, `learning_rate=0.05` and `random_state=42`. Three additional models use quantile loss for P10, P50 and P90. The P10–P90 range is a nominal 80% prediction interval; its empirical coverage, quantile ordering and pinball losses are evaluated.
 
 The seasonal-naive baseline predicts the pedestrian count from exactly 168 hours before the target. Both the baseline and the model are evaluated on the same validation and test rows using Mean Absolute Error (MAE), in pedestrians per hour.
 
@@ -216,12 +270,12 @@ The seasonal-naive baseline predicts the pedestrian count from exactly 168 hours
 
 Data is sorted by `target_timestamp` and split into 70% training, 15% validation and 15% test **before** applying the temporal gap. No random shuffling is used. The configured 24-hour forecast horizon plus a conservative 24-hour label availability buffer results in a 48-hour exclusion gap at each split boundary. Earlier split rows that fall within this gap are removed. This reduces temporal leakage risk without assuming that the actual historical label publication times are known.
 
-The test set is not used for champion selection. The candidate and the existing champion are evaluated on the same current validation rows. The alias is changed only if the candidate's validation MAE is strictly lower (or no champion exists). Unexpected registry errors are not treated as a missing champion. As the dataset grows, split boundaries can move, so successive evaluations are not guaranteed to be statistically independent.
+The test set is not used for champion selection. The candidate and the existing champion are evaluated on the same current validation rows. Ordinarily the candidate must have a strictly lower validation MAE than both the seasonal-naive baseline and the incumbent. A first champion must also beat the baseline. An explicit one-time migration option in the production workflow permits replacing a legacy champion whose provenance is incomplete, even if the new candidate does not beat that legacy champion; it must still beat the baseline. The old version is retained. This exception is not used for traceable champions. Unexpected registry errors are not treated as a missing champion. As the dataset grows, split boundaries can move, so successive evaluations are not guaranteed to be statistically independent.
 
 
 ### MS3 training results
 
-The following results were obtained from a successful automated training run on 2 December 2026 using the chronological split with a 48-hour temporal gap.
+The following historical results belong to the **version 8 candidate** from an automated training run on 2 December 2026 using the chronological split with a 48-hour temporal gap. They are not the performance of the currently served champion. A new MS4 champion evaluation is pending.
 
 #### Dataset and chronological split
 
@@ -248,7 +302,7 @@ The temporal gap combines the nominal 24-hour forecast horizon with a conservati
 | P50 pinball loss | 101.49 | 99.70 |
 | P90 pinball loss | 60.46 | 60.03 |
 
-Both original project targets were achieved by the candidate model on the held-out test set:
+Both original project targets were achieved by candidate version 8 on this specific held-out test window (6 June–30 November 2026 UTC), not established for the champion:
 
 - MAE of at most 200 pedestrians per hour: achieved (199.39).
 - At least 20% improvement over the seasonal-naive baseline: achieved (31.83%).
@@ -294,7 +348,7 @@ These historical statistics describe the broader dataset used in that evaluation
 
 ### Reproducibility and tracking
 
-Each training run logs model parameters, split configuration, baseline and model metrics, quantile metrics and model artifacts in MLflow. The MS3 reproducibility extension records the Git commit SHA, feature-store URI, split dates and row counts, temporal gap and SHA-256 hash of the prepared training dataset. The run also stores `reproducibility/training_dataset.parquet`, `reproducibility/settings.json` and `reproducibility/uv.lock`.
+Each training run logs model parameters, split configuration, baseline and model metrics, quantile metrics and model artifacts in MLflow. The MS3 reproducibility extension records the Git commit SHA, feature-store URI, split dates and row counts, temporal gap and SHA-256 hash of the prepared training dataset. The run also stores `reproducibility/training_dataset.parquet`, `reproducibility/settings.json` and `reproducibility/uv.lock`. The MS4 corrections add the exact GCS object generation, GitHub run metadata, candidate version, the run-specific quantile model URIs, the active champion version/run ID and its test MAE. GCS reads and writes are generation-conditional; concurrent replacement fails safely rather than silently losing another update.
 
 The snapshot preserves the prepared dataset used for the split even when GCS changes. To reproduce a run, use its recorded Git revision, configuration, locked dependencies and dataset snapshot rather than the latest feature store. The standard training command reads GCS; replaying a saved snapshot requires explicitly using that snapshot as the input. Use a clean Git checkout for reproducible local runs.
 
@@ -302,10 +356,11 @@ The snapshot preserves the prepared dataset used for the split even when GCS cha
 
 | Workflow | Trigger | Responsibility |
 |---|---|---|
-| `.github/workflows/feature_pipeline.yml` | Approximately every 3 hours; manual dispatch | Live features and label updates; manual historical backfill |
+| `.github/workflows/feature_pipeline.yml` | Approximately every 3 hours; manual dispatch | Live features, label updates, next-day inference and monitoring when enabled; manual historical backfill |
 | `.github/workflows/training_pipeline.yml` | Mondays at 04:30 (Europe/Zurich); manual dispatch | Training, evaluation, MLflow logging and champion selection |
+| `.github/workflows/ci.yml` | Push and pull request | Tests including the local-MLflow training smoke test |
 
-Both workflows install locked dependencies, run the unit tests and authenticate to Google Cloud before executing their pipeline. GCP authentication uses Workload Identity Federation (WIF), avoiding long-lived service-account keys.
+The feature and training workflows install locked dependencies, run tests and authenticate to Google Cloud before executing their pipeline. The feature workflow skips the comparatively expensive training smoke test; CI and the training workflow run it. Training on main skips if the latest feature workflow was not successful, and current training fails if the newest usable verified label is older than the configured 72 hours. Historical replay via `--as-of` is exempt from the freshness gate but cannot promote a model. GCP authentication uses Workload Identity Federation (WIF), avoiding long-lived service-account keys.
 
 To run the existing workflows manually, use **GitHub → Actions → Feature Pipeline / Training Pipeline → Run workflow**, select the branch and, for a historical feature backfill, select `backfill` mode and supply the date range. Run feature backfill before training if the configured store is empty.
 
@@ -314,9 +369,9 @@ For an independently cloned or forked repository, local execution works with the
 - Configure a GCP service account with the required bucket permissions and a WIF provider authorized for your GitHub repository. Allow that identity to impersonate the service account.
 - Replace `project_id`, `workload_identity_provider` and `service_account` in both workflow authentication steps with your own values. Keep the `id-token: write` permission.
 - Under **Settings → Secrets and variables → Actions**, create repository variables `MLFLOW_TRACKING_URI` and `MLFLOW_TRACKING_USERNAME`, plus the repository secret `DAGSHUB_TOKEN` (mapped to `MLFLOW_TRACKING_PASSWORD` by the training workflow).
-- Enable GitHub Actions in the repository. Trigger the workflows manually once to verify the configuration before relying on scheduled execution.
+- Enable GitHub Actions in the repository. Trigger a successful live Feature Pipeline, then the Training Pipeline. If a legacy champion lacks provenance, use its explicit one-time migration input. After verifying a traceable champion with all three quantile URIs, set the repository variable `FOOTFALL_INFERENCE_ENABLED` to `true` and run Feature Pipeline in live mode again. This enables inference and monitoring for subsequent scheduled live runs on main.
 
-GitHub schedules are best-effort and may be delayed. Avoid simultaneous feature-store writers, including manual local backfills during scheduled feature runs.
+GitHub schedules are best-effort and may be delayed. Current [GitHub Actions workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onschedule) supports the optional IANA `timezone` field under a schedule item. Without it, cron defaults to UTC; this repository explicitly uses Europe/Zurich. Avoid simultaneous feature-store writers, including manual local backfills during scheduled feature runs.
 
 ## 6. Docker
 
@@ -336,9 +391,31 @@ docker run --rm zurich-footfall \
   uv run --no-sync python -c "import footfall.features.pipeline; import footfall.training.pipeline; print('Imports successful')"
 ```
 
-The default container command starts the live feature pipeline. Actual pipeline execution inside Docker additionally requires ADC available inside the container and the correct bucket configuration. Host credentials are not automatically available inside the image. Never bake credentials into the image. Rebuild after changing `config/settings.yaml` because the configuration is copied into the image.
+The default container command starts the read-only Streamlit app using `PORT` (8080 by default), as required by Cloud Run. Actual dashboard data access requires ADC with read access to the GCS bucket. Host credentials are not automatically available inside the image. Never bake credentials into the image. Rebuild after changing `config/settings.yaml` because the configuration is copied into the image.
 
-The scheduled workflows currently execute Python directly on GitHub Actions runners rather than using Docker.
+The scheduled batch workflows execute Python directly on GitHub Actions runners. The Docker image serves the UI.
+
+### Deploy on Cloud Run
+
+Use a dedicated service account with the bucket-level `roles/storage.objectViewer` role. The dashboard needs no model-registry secrets. The example commands below assume the original GCP project and bucket; adapt them for an independent installation.
+
+```bash
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com iam.googleapis.com --project=zurich-footfall-forecast
+gcloud iam service-accounts create footfall-ui --project=zurich-footfall-forecast
+gcloud storage buckets add-iam-policy-binding gs://zurich-footfall-feature-store \
+  --member="serviceAccount:footfall-ui@zurich-footfall-forecast.iam.gserviceaccount.com" \
+  --role="roles/storage.objectViewer"
+
+gcloud run deploy zurich-footfall \
+  --source . \
+  --project=zurich-footfall-forecast \
+  --region=europe-west6 \
+  --service-account=footfall-ui@zurich-footfall-forecast.iam.gserviceaccount.com \
+  --port=8080 --memory=1Gi --min-instances=0 --max-instances=2 \
+  --allow-unauthenticated
+```
+
+Do not recreate an existing service account. The public URL is for sharing aggregate forecasts and monitoring results, not for exposing the bucket or credentials. Deployment requires authorized Cloud Run/Cloud Build access and may incur costs. See the [Cloud Run source deployment guide](https://cloud.google.com/run/docs/deploying-source-code) if the build identity needs its Cloud Run Builder role. The final deployed URL will be recorded here after successful deployment.
 
 ## 7. Repository structure
 
@@ -350,9 +427,14 @@ MLOPS/
 ├── src/footfall/
 │   ├── common/              # Configuration and HTTP retry helper
 │   ├── features/            # Ingestion, feature engineering, storage, pipeline
-│   └── training/            # Data split, models, evaluation, registry, tracking
-├── tests/                   # Automated unit tests
+│   ├── training/            # Data split, models, evaluation, registry, tracking
+│   ├── inference.py         # Batch next-day forecasts
+│   ├── prediction_store.py  # Persistent forecast history
+│   ├── monitoring.py        # Verified outcomes and performance drift
+│   └── app.py               # Read-only Streamlit UI
+├── tests/                   # Unit and training smoke tests
 ├── .dockerignore
+├── .gcloudignore
 ├── .env.example             # Credential placeholders only
 ├── .gitignore
 ├── Dockerfile
@@ -368,6 +450,6 @@ The central configuration contains the sensor, source URLs, time zone, weather m
 
 - **Historical weather:** Hystreet pedestrian observations are available from September 2021, but equivalent archived day-ahead weather forecasts are only available from 20 January 2024. According to the MS2 review, approximately 45% of the original hourly observations were therefore excluded from training. This loss of historical data is accepted to avoid using observed future weather as model input. Incomplete historical weather rows are reported and filtered from training; missing required live weather prevents live feature storage.
 - **Point-in-time availability:** historical weather uses approximately 24-hour archived forecasts; the live lead time varies. Retrieval metadata is not the true model issue time. Verified counts and the temporal buffer reduce leakage risk, but historical verification timestamps are unavailable, so exact point-in-time availability cannot be guaranteed.
-- **External services and schedules:** network requests use retries with backoff, but prolonged API outages, hourly source gaps or delayed GitHub Actions runs can still interrupt data collection. Subsequent live runs update pending labels but do not necessarily reconstruct every missed historical feature row.
-- **Storage and evaluation:** overlapping upserts may replace stored non-null values; the store is a single read-modify-write Parquet object. Moving validation windows may overlap across training runs. Quantile forecasts are trained independently and can cross. Event flags require maintenance as new dates become known.
-- **MS4:** connect live features and the registered champion to an inference pipeline, persist predictions, provide a user-facing application, deploy the system and monitor data and model behavior.
+- **External services and schedules:** network requests use retries with backoff, but prolonged API outages, hourly source gaps or delayed GitHub Actions runs can still interrupt data collection. Subsequent live runs update pending labels and recover missing timestamps in the most recent seven completed UTC days when the source is available. Older outages or rows with incomplete features require separate inspection/backfill.
+- **Storage and evaluation:** explicit overlapping backfills may replace stored non-null values; generation checks prevent lost updates but overlapping writes can fail and need a retry. The store remains one read-modify-write Parquet object. Moving validation windows may overlap across training runs. Quantile forecasts are trained independently and can cross. Event flags require maintenance as new dates become known.
+- **Live inference and monitoring:** training uses complete rows, while the native missing-value handling of the regressor may be needed for live lag features; the dashboard flags affected forecasts. Quantile sorting changes crossing intervals at serving time. Monitoring needs verified outcomes and enough issued forecasts in both drift windows. It measures realized errors, not all forms of distribution shift. The final production deployment and video remain to be verified.

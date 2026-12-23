@@ -6,12 +6,18 @@ on:
     - cron: "30 4 * * 1"
       timezone: "Europe/Zurich"
 
-  # Allow manual runs from the GitHub Actions UI.
+  # Allow manual runs from GitHub Actions.
   workflow_dispatch:
+    inputs:
+      replace_untraceable_champion:
+        description: "One-time migration of a champion without full provenance"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   id-token: write
+  actions: read
 
 concurrency:
   group: training-pipeline
@@ -19,28 +25,50 @@ concurrency:
 
 jobs:
   training-pipeline:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
     steps:
+      - name: Check latest feature workflow
+        id: feature_status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/feature_pipeline.yml/runs?branch=main&per_page=1" --jq '.workflow_runs[0].conclusion // "none"')
+          echo "Latest feature workflow: $conclusion"
+          if [ "$conclusion" = "success" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Training skipped because the latest feature workflow was not successful."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Training skipped: latest Feature Pipeline conclusion is $conclusion." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Checkout repository
+        if: steps.feature_status.outputs.ready == 'true'
         uses: actions/checkout@v7
 
       - name: Set up Python
+        if: steps.feature_status.outputs.ready == 'true'
         uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
       - name: Install uv
+        if: steps.feature_status.outputs.ready == 'true'
         uses: astral-sh/setup-uv@v10.4.0
 
       - name: Install dependencies
+        if: steps.feature_status.outputs.ready == 'true'
         run: uv sync --locked
 
       - name: Run tests
+        if: steps.feature_status.outputs.ready == 'true'
         run: uv run python -m pytest -v
 
       - name: Authenticate to Google Cloud
+        if: steps.feature_status.outputs.ready == 'true'
         uses: google-github-actions/auth@v3
         with:
           project_id: zurich-footfall-forecast
@@ -48,8 +76,16 @@ jobs:
           service_account: github-feature-pipeline@zurich-footfall-forecast.iam.gserviceaccount.com
 
       - name: Run training pipeline
+        if: steps.feature_status.outputs.ready == 'true'
         env:
+          FOOTFALL_REGISTER_MODEL: "true"
+          REPLACE_UNTRACEABLE: ${{ inputs.replace_untraceable_champion }}
           MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
           MLFLOW_TRACKING_USERNAME: ${{ vars.MLFLOW_TRACKING_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.DAGSHUB_TOKEN }}
-        run: uv run python -m footfall.training.pipeline
+        run: |
+          args=()
+          if [ "$REPLACE_UNTRACEABLE" = "true" ]; then
+            args+=(--replace-untraceable-champion)
+          fi
+          uv run python -m footfall.training.pipeline "${args[@]}"

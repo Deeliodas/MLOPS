@@ -29,6 +29,12 @@ on:
         required: false
         type: string
 
+      missing_only:
+        description: "Preserve existing timestamps during backfill"
+        required: false
+        default: true
+        type: boolean
+
 
 permissions:
   contents: read
@@ -58,7 +64,7 @@ jobs:
         run: uv sync --locked
 
       - name: Run tests
-        run: uv run python -m pytest -v
+        run: uv run python -m pytest -v --ignore=tests/test_training_pipeline.py
 
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
@@ -76,12 +82,30 @@ jobs:
         env:
           START_DATE: ${{ inputs.start_date }}
           END_DATE: ${{ inputs.end_date }}
+          MISSING_ONLY: ${{ inputs.missing_only }}
         run: |
           if [ -z "$START_DATE" ] || [ -z "$END_DATE" ]; then
             echo "Both start_date and end_date are required for backfill."
             exit 1
           fi
 
+          args=()
+          if [ "$MISSING_ONLY" = "true" ]; then
+            args+=(--missing-only)
+          fi
+
           uv run python -m footfall.features.pipeline backfill \
             --start-date "$START_DATE" \
-            --end-date "$END_DATE"
+            --end-date "$END_DATE" "${args[@]}"
+
+      - name: Run next-day inference
+        if: (github.event_name == 'schedule' || inputs.mode == 'live') && github.ref == 'refs/heads/main' && vars.FOOTFALL_INFERENCE_ENABLED == 'true'
+        env:
+          MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+          MLFLOW_TRACKING_USERNAME: ${{ vars.MLFLOW_TRACKING_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.DAGSHUB_TOKEN }}
+        run: uv run python -m footfall.inference
+
+      - name: Monitor live predictions
+        if: (github.event_name == 'schedule' || inputs.mode == 'live') && github.ref == 'refs/heads/main' && vars.FOOTFALL_INFERENCE_ENABLED == 'true'
+        run: uv run python -m footfall.monitoring

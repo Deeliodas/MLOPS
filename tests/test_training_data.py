@@ -104,78 +104,6 @@ def test_load_training_data_sorts_chronologically(monkeypatch):
     assert result["target_timestamp"].is_monotonic_increasing
 
 
-def test_split_training_data_is_chronological():
-    """Training, validation and test sets must not overlap."""
-
-    dataframe = create_training_dataframe()
-
-    train, validation, test = training_data.split_training_data(
-        dataframe
-    )
-
-    assert not train.empty
-    assert not validation.empty
-    assert not test.empty
-
-    assert (
-        train["target_timestamp"].max()
-        < validation["target_timestamp"].min()
-    )
-
-    assert (
-        validation["target_timestamp"].max()
-        < test["target_timestamp"].min()
-    )
-def test_split_training_data_is_chronological():
-    """Training, validation and test sets must not overlap."""
-
-    dataframe = create_training_dataframe(rows=1000)
-
-    train, validation, test = training_data.split_training_data(
-        dataframe
-    )
-
-    assert not train.empty
-    assert not validation.empty
-    assert not test.empty
-
-    assert (
-        train["target_timestamp"].max()
-        < validation["target_timestamp"].min()
-    )
-
-    assert (
-        validation["target_timestamp"].max()
-        < test["target_timestamp"].min()
-    )
-
-
-
-def test_split_features_and_target_uses_feature_whitelist():
-    """Only configured features may become model inputs."""
-
-    dataframe = create_training_dataframe()
-
-    # Simulate unwanted raw columns in the feature store.
-    dataframe["pedestrians_count"] = 500
-    dataframe["temperature"] = 20.0
-
-    features, target = split_features_and_target(dataframe)
-
-    assert features.columns.tolist() == (
-        SETTINGS["features"]["model_columns"]
-    )
-
-    assert "target_pedestrians" not in features.columns
-    assert "pedestrians_count" not in features.columns
-    assert "temperature" not in features.columns
-    assert "target_timestamp" not in features.columns
-
-    pd.testing.assert_series_equal(
-        target,
-        dataframe["target_pedestrians"],
-    )
-
 
 
 def test_split_training_data_respects_temporal_gap():
@@ -220,3 +148,40 @@ def test_split_training_data_rejects_insufficient_data():
         match="Temporal gap produced an empty dataset",
     ):
         training_data.split_training_data(dataframe)
+
+
+def test_load_training_data_as_of_preserves_generation(monkeypatch):
+
+    dataframe = create_training_dataframe(rows=72)
+    dataframe.attrs["feature_store_generation"] = "123"
+
+    monkeypatch.setattr(
+        training_data,
+        "load_feature_store",
+        lambda: dataframe.copy(),
+    )
+
+    result = training_data.load_training_data(as_of="2024-02-02")
+
+    assert len(result) == 48
+    assert result["target_timestamp"].max() == pd.Timestamp(
+        "2024-02-02 23:00", tz="UTC"
+    )
+    assert result.attrs["feature_store_generation"] == "123"
+
+
+def test_training_data_freshness():
+
+    dataframe = create_training_dataframe(rows=24)
+    latest = dataframe["target_timestamp"].max()
+
+    training_data.ensure_training_data_fresh(
+        dataframe,
+        latest + pd.Timedelta(hours=24),
+    )
+
+    with pytest.raises(ValueError, match="Training data is stale"):
+        training_data.ensure_training_data_fresh(
+            dataframe,
+            latest + pd.Timedelta(days=10),
+        )

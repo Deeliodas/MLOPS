@@ -25,10 +25,7 @@ def train_model(
     """Train a reproducible gradient boosting regression model."""
 
     model = HistGradientBoostingRegressor(
-        loss="absolute_error",
-        max_iter=200,
-        learning_rate=0.05,
-        random_state=42,
+        **SETTINGS["training"]["model"],
     )
 
     model.fit(
@@ -47,10 +44,11 @@ def train_quantile_models(
 ) -> dict[str, HistGradientBoostingRegressor]:
     """Train P10, P50, and P90 quantile regression models."""
 
-    quantiles = {
-        "p10": 0.10,
-        "p50": 0.50,
-        "p90": 0.90,
+    quantiles = SETTINGS["training"]["quantiles"]
+    model_settings = {
+        key: value
+        for key, value in SETTINGS["training"]["model"].items()
+        if key != "loss"
     }
 
     models = {}
@@ -59,9 +57,7 @@ def train_quantile_models(
         model = HistGradientBoostingRegressor(
             loss="quantile",
             quantile=quantile,
-            max_iter=200,
-            learning_rate=0.05,
-            random_state=42,
+            **model_settings,
         )
 
         model.fit(

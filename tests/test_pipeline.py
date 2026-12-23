@@ -144,3 +144,70 @@ def test_update_verified_targets_with_empty_store(monkeypatch):
     )
 
     assert updated_count == 0
+
+def test_recover_missing_days_preserves_existing_rows(monkeypatch):
+    reference = pd.Timestamp("2026-11-29 12:00", tz="UTC")
+    source = pd.DataFrame({
+        "timestamp": pd.date_range(
+            "2026-11-22", "2026-11-28 23:00", freq="h", tz="UTC"
+        )
+    })
+    # One absent day and one partial day.
+    missing_day = pd.Timestamp("2026-11-25", tz="UTC")
+    missing_hour = pd.Timestamp("2026-11-27 12:00", tz="UTC")
+    stored = source.loc[
+        (source["timestamp"].dt.normalize() != missing_day)
+        & (source["timestamp"] != missing_hour)
+    ].rename(columns={"timestamp": "target_timestamp"})
+
+    monkeypatch.setattr(pipeline, "load_feature_store", lambda: stored)
+
+    calls = []
+
+    def fake_backfill(start_date, end_date, *, missing_only, pedestrian_dataframe):
+        assert start_date == end_date
+        assert missing_only is True
+        assert pedestrian_dataframe is source
+        calls.append(start_date)
+        return 24 if start_date == "2026-11-25" else 1
+
+    monkeypatch.setattr(pipeline, "run_backfill", fake_backfill)
+
+    assert pipeline.recover_missing_days(source, reference) == 25
+    assert calls == ["2026-11-25", "2026-11-27"]
+
+
+def test_backfill_missing_only_keeps_existing_timestamp(monkeypatch):
+    timestamps = pd.date_range(
+        "2026-11-25", periods=2, freq="h", tz="UTC"
+    )
+    rows = pd.DataFrame({
+        "target_timestamp": timestamps,
+        "forecast_temperature": [10.0, 11.0],
+    })
+
+    monkeypatch.setattr(
+        pipeline, "load_historical_weather", lambda **kwargs: pd.DataFrame()
+    )
+    monkeypatch.setattr(
+        pipeline, "build_training_features", lambda *args: rows.copy()
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "load_feature_store",
+        lambda: rows.iloc[[0]].copy(),
+    )
+
+    saved = []
+    monkeypatch.setattr(
+        pipeline, "save_feature_rows", lambda data: saved.append(data)
+    )
+
+    assert pipeline.run_backfill(
+        "2026-11-25",
+        "2026-11-25",
+        missing_only=True,
+        pedestrian_dataframe=pd.DataFrame(),
+    ) == 1
+
+    assert saved[0]["target_timestamp"].tolist() == [timestamps[1]]
