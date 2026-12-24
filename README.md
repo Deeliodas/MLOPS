@@ -2,9 +2,9 @@
 
 **Live dashboard:** [Zurich Footfall Forecast](https://zurich-footfall-1098174852521.europe-west6.run.app)  
 **Demo video (MS4):** [Watch the demo](REPLACE_WITH_UNLISTED_VIDEO_URL)  
-**Experiment tracking:** [DagsHub MLflow experiment](REPLACE_WITH_DAGSHUB_EXPERIMENT_URL) · [Registered model](REPLACE_WITH_DAGSHUB_REGISTERED_MODEL_URL)
+**Experiment tracking:** [DagsHub MLflow experiment](https://dagshub.com/Deeliodas/MLOPS.mlflow/#/experiments/0/runs?searchFilter=&orderByKey=attributes.start_time&orderByAsc=false&startTime=ALL&lifecycleFilter=Active&modelVersionFilter=All+Runs&datasetsFilter=W10%3D) · [Registered model](https://dagshub.com/Deeliodas/MLOPS.mlflow/#/models/zurich-footfall-model)
 
-<!-- Replace the three REPLACE_WITH_ link targets with the actual video, experiment and registered model URLs before submission. -->
+<!-- Replace REPLACE_WITH_UNLISTED_VIDEO_URL with the unlisted video URL before submission. -->
 
 An MLOps project for forecasting hourly pedestrian traffic at **Bahnhofstrasse (Mitte), Zurich** (Hystreet sensor 329). The forecast is intended to support next-day operational decisions, such as shop staffing.
 
