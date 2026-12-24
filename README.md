@@ -1,8 +1,14 @@
 # Zurich Footfall Forecast
 
+**Live dashboard:** [Zurich Footfall Forecast](https://zurich-footfall-1098174852521.europe-west6.run.app)  
+**Demo video (MS4):** [Watch the demo](REPLACE_WITH_UNLISTED_VIDEO_URL)  
+**Experiment tracking:** [DagsHub MLflow experiment](REPLACE_WITH_DAGSHUB_EXPERIMENT_URL) · [Registered model](REPLACE_WITH_DAGSHUB_REGISTERED_MODEL_URL)
+
+<!-- Replace the three REPLACE_WITH_ link targets with the actual video, experiment and registered model URLs before submission. -->
+
 An MLOps project for forecasting hourly pedestrian traffic at **Bahnhofstrasse (Mitte), Zurich** (Hystreet sensor 329). The forecast is intended to support next-day operational decisions, such as shop staffing.
 
-**Milestone:** MS4 in progress — review corrections and live-system code are implemented. The November backfill and feature pipeline were verified locally on 23 December 2026. Champion migration, automated inference and the deployed UI still require production verification.
+**Milestone:** MS4 — live system. The automated feature and training pipelines have run successfully, the traceable champion version 13 has produced its first next-day forecasts, and the Streamlit dashboard was deployed to Google Cloud Run on 23 December 2026. Verified live outcomes were not yet available at the first deployment; live accuracy and performance drift are evaluated as labels arrive.
 
 The model uses a nominal 24-hour forecast horizon. The live feature pipeline prepares all hours of the next local calendar day; the actual lead time therefore depends on when the pipeline runs. The project has two performance targets on an out-of-time test set: MAE of at most 200 pedestrians per hour and at least 20% lower MAE than the weekly seasonal-naive baseline.
 
@@ -61,7 +67,7 @@ The source data is public. **The project's original GCS bucket is private**, so 
 
 ### Step 1 — Clone and install
 
-Copy the HTTPS clone URL from the repository's **Code** menu on GitHub. Replace the placeholder below with that URL.
+Clone the public GitHub repository:
 
 ```bash
 git clone https://github.com/Deeliodas/MLOPS.git
@@ -78,7 +84,7 @@ If the repository is cloned into a differently named directory, use that directo
 uv run pytest -v
 ```
 
-The automated tests cover feature construction, temporal splits, feature schemas, label updates, storage, evaluation and model promotion. Unit tests mock external services. The training smoke test uses synthetic features and a temporary local SQLite MLflow store. No cloud credentials are required to run the tests.
+The 52 automated test cases passed locally on 23 December 2026. They cover feature construction, temporal splits, feature schemas, label updates, storage, evaluation, model promotion, inference and monitoring. Unit tests mock external services. The training smoke test uses synthetic features and a temporary local SQLite MLflow store. No cloud credentials are required to run the tests.
 
 For a code review or local test-only setup, Steps 1–2 are sufficient.
 
@@ -222,9 +228,9 @@ Each complete hourly batch is stored in `gs://zurich-footfall-feature-store/pred
 uv run streamlit run src/footfall/app.py
 ```
 
-Open the local URL printed by Streamlit. ADC with read access to the feature/prediction bucket is sufficient. The UI does not need the MLflow token or write permissions. It never combines rows from different batches and does not present an older target day as tomorrow. The latest prediction batch is marked stale after nine hours.
+Open the local URL printed by Streamlit. ADC with read access to the feature/prediction bucket is sufficient. The UI does not need the MLflow token or write permissions. It never combines rows from different batches and does not present an older target day as tomorrow. The latest prediction batch is marked stale after nine hours. Open the cloud dashboard using the link at the top of this README without installing Python.
 
-The monitoring tab compares the latest issued pre-target forecast for each hour with the corresponding verified Hystreet observation, for the most recent 30 days. It reports live MAE, interval coverage, baseline MAE on the same comparable hours and raw quantile crossings. A simple performance drift alert compares two non-overlapping seven-day windows if both contain at least 24 verified hours. An increase of more than 20% triggers an alert. This is a performance indicator, not a statistical test of input or concept drift. Until verified outcomes arrive, monitoring explicitly reports that results are pending.
+The monitoring tab compares the latest issued pre-target forecast for each hour with the corresponding verified Hystreet observation, for the most recent 30 days. It reports live MAE, interval coverage, baseline MAE on the same comparable hours and raw quantile crossings. A simple performance drift alert compares two non-overlapping seven-day windows if both contain at least 24 verified hours. An increase of more than 20% triggers an alert. With at least 24 matched hours, warnings are also issued if live MAE exceeds 200 or observed interval coverage is outside the configured 70–90% tolerance. This is a performance indicator, not a statistical test of input or concept drift. Until verified outcomes arrive, monitoring explicitly reports that results are pending.
 
 ## 3. Data and feature engineering
 
@@ -264,7 +270,7 @@ Historical and live rows share the unique key `target_timestamp`. Upserts append
 
 Model hyperparameters and quantile levels are defined in `config/settings.yaml` and logged directly from that configuration. The point model is a scikit-learn `HistGradientBoostingRegressor` with `loss="absolute_error"`, `max_iter=200`, `learning_rate=0.05` and `random_state=42`. Three additional models use quantile loss for P10, P50 and P90. The P10–P90 range is a nominal 80% prediction interval; its empirical coverage, quantile ordering and pinball losses are evaluated.
 
-The seasonal-naive baseline predicts the pedestrian count from exactly 168 hours before the target. Both the baseline and the model are evaluated on the same validation and test rows using Mean Absolute Error (MAE), in pedestrians per hour.
+The seasonal-naive baseline predicts the pedestrian count from exactly 168 hours before the target. Both the baseline and the model are evaluated on the same validation and test rows using Mean Absolute Error (MAE), in pedestrians per hour. Gradient boosting was chosen to learn nonlinear relationships between time, weather and lag features with modest training cost; a linear model would be simpler but less flexible without additional transformations.
 
 ### Chronological data split
 
@@ -272,79 +278,82 @@ Data is sorted by `target_timestamp` and split into 70% training, 15% validation
 
 The test set is not used for champion selection. The candidate and the existing champion are evaluated on the same current validation rows. Ordinarily the candidate must have a strictly lower validation MAE than both the seasonal-naive baseline and the incumbent. A first champion must also beat the baseline. An explicit one-time migration option in the production workflow permits replacing a legacy champion whose provenance is incomplete, even if the new candidate does not beat that legacy champion; it must still beat the baseline. The old version is retained. This exception is not used for traceable champions. Unexpected registry errors are not treated as a missing champion. As the dataset grows, split boundaries can move, so successive evaluations are not guaranteed to be statistically independent.
 
+### MS4 training results
 
-### MS3 training results
-
-The following historical results belong to the **version 8 candidate** from an automated training run on 2 December 2026 using the chronological split with a 48-hour temporal gap. They are not the performance of the currently served champion. A new MS4 champion evaluation is pending.
+The following results are from the reference GitHub Actions training run on **23 December 2026**, which produced **version 13**, the champion at the time of the initial Cloud Run deployment. They are offline metrics, not live monitoring results. Future automated retraining can change the champion.
 
 #### Dataset and chronological split
 
-The prepared dataset contained 24,452 rows before applying the temporal gaps. A total of 96 rows were excluded at the split boundaries to reduce temporal leakage risk.
+The prepared dataset contained 25,483 verified, complete rows and 15 model features. The split was 70/15/15 before the temporal gaps; 96 rows were excluded at the boundaries.
 
 | Dataset | Rows | Start (UTC) | End (UTC) |
 |---|---:|---|---|
-| Training | 17,068 | 2024-01-20 | 2025-12-31 |
-| Validation | 3,620 | 2026-01-02 | 2026-06-04 |
-| Test | 3,668 | 2026-06-06 | 2026-11-30 |
+| Training | 17,790 | 2024-01-20 00:00 | 2026-01-30 05:00 |
+| Validation | 3,774 | 2026-02-01 06:00 | 2026-07-10 15:00 |
+| Test | 3,823 | 2026-07-12 16:00 | 2026-12-22 22:00 |
 
-The temporal gap combines the nominal 24-hour forecast horizon with a conservative 24-hour label availability buffer. The actual separation between the remaining split boundaries is 49 hours.
+The retained splits contain 25,387 rows in total. The difference between the last retained target timestamp in one split and the first target timestamp in the next is 49 hours (48 excluded hours).
 
 #### Model performance
 
 | Metric | Validation | Test |
 |---|---:|---:|
-| Seasonal-naive MAE | 335.34 | 292.49 |
-| Point-model MAE | 202.98 | 199.39 |
-| Improvement over baseline | 39.47% | 31.83% |
-| P10–P90 empirical coverage | 77.18% | 79.28% |
-| Correctly ordered quantiles | 98.87% | 99.07% |
-| P10 pinball loss | 45.68 | 42.53 |
-| P50 pinball loss | 101.49 | 99.70 |
-| P90 pinball loss | 60.46 | 60.03 |
+| Seasonal-naive MAE | 321.52 | 322.65 |
+| Point-model MAE | 200.55 | 231.94 |
+| Improvement over baseline | 37.62% | 28.11% |
+| P10–P90 empirical coverage | 77.74% | 78.18% |
+| Correctly ordered quantiles | 98.60% | 98.93% |
+| P10 pinball loss | 44.56 | 50.13 |
+| P50 pinball loss | 100.28 | 115.97 |
+| P90 pinball loss | 59.43 | 69.11 |
 
-Both original project targets were achieved by candidate version 8 on this specific held-out test window (6 June–30 November 2026 UTC), not established for the champion:
+#### Project targets
 
-- MAE of at most 200 pedestrians per hour: achieved (199.39).
-- At least 20% improvement over the seasonal-naive baseline: achieved (31.83%).
+| Target | Held-out test result (v13) | Status |
+|---|---:|---|
+| MAE <= 200 pedestrians per hour | 231.94 | Not met |
+| At least 20% improvement over the weekly baseline | 28.11% | Met |
 
-The empirical test coverage of the nominal 80% P10–P90 prediction interval is 79.28%.
+The nominal 80% prediction interval achieved an empirical test coverage of 78.18%. These results are from the raw trained models, before the non-negative clipping and quantile ordering used in live inference.
 
-#### Champion selection
+For comparison, the MS3 candidate (version 8, 2 December 2026) achieved test MAE 199.39 against baseline MAE 292.49 (31.83% improvement) on the 6 June–30 November 2026 UTC test window. That candidate was not promoted. The chronological splits move as new data arrives, and the MS3 and MS4 values come from different test windows; they are not a controlled comparison of model versions. The MS4 reference test window includes data through 22 December 2026. The absolute MAE target is not met on this newer window.
 
-| Model | Validation MAE |
+#### Champion selection and migration
+
+| Model | MAE on the same MS4 validation rows |
 |---|---:|
-| Existing champion (version 5) | 198.88 |
-| New candidate (version 8) | 202.98 |
+| Seasonal-naive baseline | 321.52 |
+| Legacy champion (version 5) | 199.26 |
+| Candidate (version 13) | 200.55 |
 
-Both models were evaluated on the same validation rows. Since the candidate did not improve validation MAE, model version 5 retained the `champion` alias.
+Version 13 was promoted through the explicit one-time legacy migration option. Its validation MAE was slightly higher than that of version 5, but it beat the baseline and was trained in the production workflow with full provenance. Version 5 lacked that provenance and the run-specific quantile model links required for serving. It remains in the registry as a historical version.
 
-The reported test metrics belong to candidate version 8, not to the current champion. The test set was not used for champion selection.
+The migration exception does not apply to traceable champions. Subsequent normal candidates must improve on the incumbent and the baseline using the same current validation rows. The test set does not determine promotion. The reference run separately logged the active champion's test MAE (231.944394); the logged champion validation MAE (199.255186) refers to the pre-promotion incumbent.
 
-#### Experiment reference
+#### Reference training run
 
-- Training date: 2 December 2026
-- Git commit: `db2b0e28f1`
-- MLflow experiment: `zurich-footfall-training`
-- MLflow run ID: `44cc156c08764592b03c1846acd12c8e`
-- Registered candidate: version 8
-- Champion: version 5
-- Run status: FINISHED
+| Item | Value |
+|---|---|
+| Training date | 23 December 2026 |
+| Registered model | `zurich-footfall-model` |
+| Champion at deployment | Version 13 |
+| MLflow experiment | `zurich-footfall-training` |
+| MLflow run ID | `c0c22385e1484b4a87575098cd5d68fc` |
+| Run status | FINISHED |
+| Git commit | [`106a8c73be8a87e4d17d48d4db00a1e7532b74c6`](https://github.com/Deeliodas/MLOPS/commit/106a8c73be8a87e4d17d48d4db00a1e7532b74c6) |
+| Workflow | [GitHub Actions run 51434098701](https://github.com/Deeliodas/MLOPS/actions/runs/51434098701) |
+| GCS feature-store generation | `1798058094259231` |
+| Prepared dataset SHA-256 | `522808c9c9376f7dc6959e5e407a1aa83e9b71cfbc89e9b800e151e4d361d297` |
+| Training cutoff | latest |
+| Traceability check | Passed |
+| Point model URI | `models:/m-02512a2669a14af2a5f61ec480cc730f` |
+| P10 model URI | `models:/m-0f3f69b82e9c417c9c89429ce6b55c1f` |
+| P50 model URI | `models:/m-d8cc8ff798894ce2abcd9c3d37111b36` |
+| P90 model URI | `models:/m-416ed3540dd945b99f29927279235141` |
 
-The run also successfully stored the prepared training dataset, configuration and dependency lockfile as reproducibility artifacts.
+The deployed point model and its three quantile models originate from the same MLflow run. The GitHub run above identifies the code and production training execution; the MLflow run and dataset hash identify the model training record and prepared data. The GCS generation identifies the object read for that run.
 
-#### Historical baseline statistics
-
-A separate historical feature-store baseline evaluation recorded:
-
-| Metric | Value |
-|---|---:|
-| Verified labeled rows | 24,456 |
-| Seasonal-naive MAE | 327.19 |
-| Mean hourly pedestrian count | 1,592.66 |
-| Peak hourly pedestrian count | 15,050 |
-
-These historical statistics describe the broader dataset used in that evaluation, not the held-out test set of the current reference run.
-
+The first next-day forecast batch was issued on 23 December 2026 for all 24 hours of 24 December 2026, and the local dashboard displayed version 13.
 
 ### Reproducibility and tracking
 
@@ -415,7 +424,23 @@ gcloud run deploy zurich-footfall \
   --allow-unauthenticated
 ```
 
-Do not recreate an existing service account. The public URL is for sharing aggregate forecasts and monitoring results, not for exposing the bucket or credentials. Deployment requires authorized Cloud Run/Cloud Build access and may incur costs. See the [Cloud Run source deployment guide](https://cloud.google.com/run/docs/deploying-source-code) if the build identity needs its Cloud Run Builder role. The final deployed URL will be recorded here after successful deployment.
+Do not recreate an existing service account. Deployment requires authorized Cloud Run/Cloud Build access and may incur costs. Cloud Run can scale to zero when unused; the maximum of two instances limits concurrent instances, not total cost. See the [Cloud Run source deployment guide](https://cloud.google.com/run/docs/deploying-source-code).
+
+If the build account lacks permission to read the uploaded source or build the image, grant the documented `roles/run.builder` role to the actual Cloud Build identity. In the original project, the build used the default Compute Engine service account:
+
+```bash
+gcloud projects add-iam-policy-binding zurich-footfall-forecast \
+  --member="serviceAccount:1098174852521-compute@developer.gserviceaccount.com" \
+  --role="roles/run.builder"
+```
+
+This is a build-time role; the runtime identity `footfall-ui` retains read-only GCS access. Before deployment, inspect the upload list with `gcloud meta list-files-for-upload`; `.gcloudignore` and `.dockerignore` exclude local data and credentials. Do not upload secrets. If startup fails, check the revision logs and confirm that the Dockerfile starts Streamlit rather than a batch feature job.
+
+**Deployment reference:** On 23 December 2026, Cloud Run deployed revision `zurich-footfall-00002-mqs` in `europe-west6`, serving 100% of traffic.
+
+**Service URL:** [https://zurich-footfall-1098174852521.europe-west6.run.app](https://zurich-footfall-1098174852521.europe-west6.run.app)
+
+The deployed service is configured for unauthenticated access to aggregate forecasts and monitoring results. The underlying bucket remains private. The UI reads prediction history and verified outcomes from GCS; no model-registry token or GCS write access is required. Scheduled feature, training and inference jobs run separately in GitHub Actions and do not depend on UI traffic.
 
 ## 7. Repository structure
 
@@ -445,11 +470,10 @@ MLOPS/
 
 The central configuration contains the sensor, source URLs, time zone, weather model, forecast horizon, feature whitelist, event dates, feature-store location and training split settings. Milestone summaries and the project proposal belong in `docs/`.
 
-## 8. Current limitations and next steps
-
+## 8. Current limitations
 
 - **Historical weather:** Hystreet pedestrian observations are available from September 2021, but equivalent archived day-ahead weather forecasts are only available from 20 January 2024. According to the MS2 review, approximately 45% of the original hourly observations were therefore excluded from training. This loss of historical data is accepted to avoid using observed future weather as model input. Incomplete historical weather rows are reported and filtered from training; missing required live weather prevents live feature storage.
 - **Point-in-time availability:** historical weather uses approximately 24-hour archived forecasts; the live lead time varies. Retrieval metadata is not the true model issue time. Verified counts and the temporal buffer reduce leakage risk, but historical verification timestamps are unavailable, so exact point-in-time availability cannot be guaranteed.
 - **External services and schedules:** network requests use retries with backoff, but prolonged API outages, hourly source gaps or delayed GitHub Actions runs can still interrupt data collection. Subsequent live runs update pending labels and recover missing timestamps in the most recent seven completed UTC days when the source is available. Older outages or rows with incomplete features require separate inspection/backfill.
 - **Storage and evaluation:** explicit overlapping backfills may replace stored non-null values; generation checks prevent lost updates but overlapping writes can fail and need a retry. The store remains one read-modify-write Parquet object. Moving validation windows may overlap across training runs. Quantile forecasts are trained independently and can cross. Event flags require maintenance as new dates become known.
-- **Live inference and monitoring:** training uses complete rows, while the native missing-value handling of the regressor may be needed for live lag features; the dashboard flags affected forecasts. Quantile sorting changes crossing intervals at serving time. Monitoring needs verified outcomes and enough issued forecasts in both drift windows. It measures realized errors, not all forms of distribution shift. The final production deployment and video remain to be verified.
+- **Live inference and monitoring:** training uses complete rows, while the native missing-value handling of the regressor may be needed for live lag features; the dashboard flags affected forecasts. Quantile sorting changes crossing intervals at serving time. Monitoring needs verified outcomes and enough issued forecasts in both drift windows. It measures realized errors, not all forms of distribution shift. At the first deployment on 23 December 2026, the latest verified label was 22 December at 23:00 CET, while the first served forecast targeted 24 December. Live metrics and drift therefore still needed verification with subsequently arriving labels; this pending state is displayed rather than inventing metrics.
